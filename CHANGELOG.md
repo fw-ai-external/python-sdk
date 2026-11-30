@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.40 (2026-11-30)
+
+Full Changelog: [v1.2.39...v1.2.40](https://github.com/fw-ai-external/python-sdk/compare/v1.2.39...v1.2.40)
+
+### Features
+* **training-sdk:** select AdamW or DiMuon once with typed `optimizer=` on dedicated trainer provisioning; managed models and resume inherit the family. Add `DimuonParams` and `optim_params=` while retaining positional and legacy `adam_params=` calls. Full-state serverless resume uses checkpoint optimizer identity. Dedicated provisioning requires the control-plane trainer `training_config.optimizer` field.
+
 ## 1.2.39 (2026-11-25)
 
 Full Changelog: [v1.2.38...v1.2.39](https://github.com/fw-ai-external/python-sdk/compare/v1.2.38...v1.2.39)

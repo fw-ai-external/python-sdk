@@ -9,6 +9,7 @@ from datetime import timedelta
 from dataclasses import field, replace, dataclass
 from concurrent.futures import ThreadPoolExecutor
 
+from fireworks.training.sdk import types
 from fireworks.training.sdk.client import (
     DEFAULT_LORA_ALPHA,
     FiretitanServiceClient,
@@ -48,6 +49,7 @@ from fireworks.training.sdk.concurrency import SamplingConcurrencyController
 from fireworks.training.sdk._snapshot_chain import (
     build_incremental_metadata,
 )
+from fireworks.training.sdk._trainer_optimizer import validate_reattached_optimizer
 from fireworks.training.sdk.tokenizer_identity import is_code_free_model_name
 
 if TYPE_CHECKING:
@@ -186,7 +188,25 @@ class FiretitanProvisioningConfig:
     active KV during async hotload.
     """
 
+    optimizer: types.OptimizerConfig | None = None
+    """Trainer optimizer, fixed at creation; omitted selects AdamW.
+
+    Model clients inherit this family. An explicit model optimizer must match.
+    """
+
     def __post_init__(self) -> None:
+        if self.optimizer is not None and not isinstance(
+            self.optimizer, (types.AdamOptimizerConfig, types.DimuonOptimizerConfig)
+        ):
+            raise ValueError("optimizer requires AdamOptimizerConfig, DimuonOptimizerConfig, or None")
+        if self.optimizer is not None and self.forward_only:
+            raise ValueError("forward-only trainers cannot select an optimizer")
+        if isinstance(self.optimizer, types.DimuonOptimizerConfig) and (
+            (self.max_lora_rank or self.lora_rank) <= 0
+            or self.projection_head_dim
+            or not all((self.train_mlp, self.train_attn, self.train_unembed))
+        ):
+            raise ValueError("DiMuon requires LoRA with all adapter categories enabled and no projection head")
         object.__setattr__(self, "reset_prompt_cache", normalize_reset_prompt_cache(self.reset_prompt_cache))
         if self.weight_sync_transport not in (None, "RDMA"):
             raise ValueError("weight_sync_transport must be 'RDMA' or None")
@@ -226,9 +246,7 @@ class FiretitanProvisioningConfig:
 
         lora_capacity = self.max_lora_rank if self.max_lora_rank is not None else self.lora_rank
         if self.reference_training_shape_id and lora_capacity > 0 and not self.forward_only:
-            raise ValueError(
-                "Omit reference_training_shape_id for a LoRA policy to reuse its frozen base"
-            )
+            raise ValueError("Omit reference_training_shape_id for a LoRA policy to reuse its frozen base")
 
 
 _ManagedTinkerConfig = FiretitanProvisioningConfig
@@ -605,6 +623,8 @@ def _create_managed_tinker_client(
                 "lora_rank": config.lora_rank,
                 "user_metadata": user_metadata,
             }
+            if config.optimizer is not None:
+                create_model_kwargs["optimizer"] = config.optimizer
             if config.projection_head_dim is not None:
                 create_model_kwargs["projection_head_dim"] = config.projection_head_dim
             if config.lora_rank > 0:
@@ -721,6 +741,7 @@ def _reference_managed_config(config: _ManagedTinkerConfig) -> _ManagedTinkerCon
         create_deployment=False,
         weight_sync_transport=None,
         forward_only=True,
+        optimizer=None,
         reference_required=False,
         trainer_replica_count=None,
         cleanup_trainer_on_close=config.cleanup_reference_trainer_on_close,
@@ -812,6 +833,7 @@ def _build_trainer_job_config(
         projection_head_dim=config.projection_head_dim,
         max_context_length=max_context_length,
         learning_rate=config.learning_rate,
+        optimizer=config.optimizer,
         trainer_replica_count=config.trainer_replica_count,
         display_name=config.display_name,
         region=config.region,
@@ -846,7 +868,13 @@ def _start_or_reuse_trainer(
         object.__setattr__(config, "trainer_job_id", trainer_job_id)
 
     if explicit_trainer_job_id:
-        if trainer_mgr.try_get(trainer_job_id) is not None:
+        existing_job = trainer_mgr.try_get(trainer_job_id)
+        if existing_job is not None:
+            validate_reattached_optimizer(
+                existing_job,
+                config.optimizer.type if config.optimizer is not None else "adamw",
+                forward_only=config.forward_only,
+            )
             logger.info("Reusing trainer job %s", trainer_job_id)
             return _StartedTrainer(
                 job=CreatedTrainerJob(

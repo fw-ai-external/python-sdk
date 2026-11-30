@@ -5,6 +5,12 @@ from fireworks.training.sdk.types.cursor import Cursor as Cursor
 from fireworks.training.sdk.types.shared import UntypedAPIFuture as UntypedAPIFuture
 from fireworks.training.sdk.types.model_id import ModelID as ModelID
 from fireworks.training.sdk.types.severity import Severity as Severity
+from fireworks.training.sdk.types.optimizer import (
+    DimuonParams as DimuonParams,
+    OptimizerConfig as OptimizerConfig,
+    AdamOptimizerConfig as AdamOptimizerConfig,
+    DimuonOptimizerConfig as DimuonOptimizerConfig,
+)
 from fireworks.training.sdk.types.checkpoint import (
     Checkpoint as Checkpoint,
     CheckpointType as CheckpointType,
@@ -37,6 +43,7 @@ from fireworks.training.sdk.types.session_end_event import SessionEndEvent as Se
 from fireworks.training.sdk.types.encoded_text_chunk import EncodedTextChunk as EncodedTextChunk
 from fireworks.training.sdk.types.optim_step_request import (
     AdamParams as AdamParams,
+    OptimParams as OptimParams,
     OptimStepRequest as OptimStepRequest,
 )
 from fireworks.training.sdk.types.telemetry_response import TelemetryResponse as TelemetryResponse

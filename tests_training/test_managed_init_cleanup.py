@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from fireworks.training.sdk import managed
+from fireworks.training.sdk import types, managed
 
 
 @pytest.fixture
@@ -161,3 +161,24 @@ def test_success_transfers_cleanup_to_caller(setup_resources: SimpleNamespace) -
     r.service.holder.close.assert_called_once()
     r.trainer_mgr.delete.assert_called_once_with("trainer")
     r.deploy_mgr.delete.assert_called_once_with("rollout")
+
+
+@pytest.mark.parametrize("optimizer", [None, "adamw", "dimuon"])
+def test_eager_model_inherits_trainer_optimizer(setup_resources: SimpleNamespace, optimizer: str | None) -> None:
+    r = setup_resources
+    handle = r.create(
+        api_key="test",
+        config=managed.FiretitanProvisioningConfig(
+            base_model="test/model",
+            lora_rank=32,
+            optimizer=(types.DimuonOptimizerConfig() if optimizer == "dimuon" else types.AdamOptimizerConfig())
+            if optimizer is not None
+            else None,
+        ),
+    )
+    kwargs = r.service.create_training_client.call_args.kwargs
+    if optimizer is None:
+        assert "optimizer" not in kwargs
+    else:
+        assert kwargs["optimizer"].type == optimizer
+    handle.close()

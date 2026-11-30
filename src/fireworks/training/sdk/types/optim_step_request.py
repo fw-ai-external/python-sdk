@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Union, Optional
 from typing_extensions import Literal
+
+from pydantic import model_validator
 
 from fireworks.training.sdk._core._compat import ConfigDict
 from fireworks.training.sdk._core._models import StrictBase
 from fireworks.training.sdk.types.model_id import ModelID
+from fireworks.training.sdk.types.optimizer import DimuonParams
 
 __all__ = ["OptimStepRequest", "AdamParams"]
 
@@ -32,8 +35,18 @@ class AdamParams(StrictBase):
     """Maximum global gradient norm. If the global gradient norm is greater than this value, it will be clipped to this value. 0.0 means no clipping."""
 
 
+OptimParams = Union[AdamParams, DimuonParams]
+
+
 class OptimStepRequest(StrictBase):
-    adam_params: AdamParams
+    adam_params: Optional[AdamParams] = None
+    optimizer_params: Optional[DimuonParams] = None
+
+    @model_validator(mode="after")
+    def validate_optimizer_fields(self) -> "OptimStepRequest":
+        if (self.adam_params is None) == (self.optimizer_params is None):
+            raise ValueError("Provide exactly one of adam_params or optimizer_params")
+        return self
 
     model_id: ModelID
 

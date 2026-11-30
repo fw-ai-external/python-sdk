@@ -49,6 +49,10 @@ def test_native_json_operations_match_frozen_baseline(route: str, comms: str) ->
 def test_native_public_method_signatures_match_frozen_baseline(cls: type) -> None:
     current = shape(cls)
     if cls is sdk_client.FiretitanTrainingClient:
+        for name in ("optim_step", "optim_step_async"):
+            assert current[name]["params"].pop() == ["adam_params", "KEYWORD_ONLY", "None"]
+            assert current[name]["params"][1] == ["optim_params", "POSITIONAL_OR_KEYWORD", "None"]
+            current[name]["params"][1] = ["adam_params", "POSITIONAL_OR_KEYWORD", "<class 'inspect._empty'>"]
         assert current.pop("validate_loss_capabilities") == {
             "async": False,
             "params": [
@@ -62,6 +66,14 @@ def test_native_public_method_signatures_match_frozen_baseline(cls: type) -> Non
             "params": [["self", "POSITIONAL_OR_KEYWORD", "<class 'inspect._empty'>"]],
         }
     if cls is sdk_client.FiretitanServiceClient:
+        for name in (
+            "create_training_client",
+            "create_lora_training_client",
+            "create_lora_training_client_async",
+            "create_training_client_from_state",
+            "create_training_client_from_state_async",
+        ):
+            assert current[name]["params"].pop() == ["optimizer", "POSITIONAL_OR_KEYWORD", "None"]
         assert current.pop("delete_training_session") == {
             "async": False,
             "params": [["self", "POSITIONAL_OR_KEYWORD", "<class 'inspect._empty'>"]],
@@ -117,3 +129,19 @@ def test_native_public_method_signatures_match_frozen_baseline(cls: type) -> Non
             expected.pop(name)
             assert not hasattr(cls, name)
     assert current == expected
+
+
+@pytest.mark.parametrize("comms", ["v1", "v2"])
+def test_dimuon_dedicated_json_create_and_step(comms: str) -> None:
+    calls = wire_probe("dedicated", comms, dimuon=True)
+    create = next(call["body"] for call in calls if call["operation"] == "create_model")
+    step = next(call["body"] for call in calls if call["operation"] == "optim_step")
+    assert create["optimizer_config"] == {"type": "dimuon"}
+    assert "adam_params" not in step
+    assert step["optimizer_params"] == {
+        "type": "dimuon",
+        "learning_rate": 1e-5,
+        "beta1": 0.9,
+        "grad_clip_norm": 0.0,
+        "emit_grad_norm_metrics": "detailed",
+    }

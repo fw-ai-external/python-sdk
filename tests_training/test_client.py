@@ -384,6 +384,7 @@ class TestForwardBackward:
         assert result is future
         assert client.holder._client_config.parallel_fwdbwd_chunks is True
 
+
 class TestRoutingMatrixChunkSizing:
     @staticmethod
     def _make_client() -> FiretitanTrainingClient:
@@ -406,6 +407,7 @@ class TestRoutingMatrixChunkSizing:
             copied.side_effect = AssertionError("Dense values copied to a Python list")
             assert client._estimate_bytes_count(datum) == 80
             assert _count_response_tokens([datum]) == 2.0
+
 
 class TestParallelChunkSubmission:
     class _ClientContext:
@@ -828,6 +830,40 @@ class TestOptimStep:
         holder.run_coroutine_threadsafe.side_effect = self._ImmediateThreadFuture
         client.holder = holder
         return client
+
+    @pytest.mark.parametrize("async_call", [False, True])
+    @pytest.mark.parametrize("keyword", [None, "optim_params", "adam_params"])
+    def test_dimuon_uses_optimizer_params(self, async_call: bool, keyword: str | None) -> None:
+        captured = {}
+        client = self._make_client(captured)
+        params = types.DimuonParams(learning_rate=0.001, beta1=0.8)
+        with patch("fireworks.training.sdk.client._APIFuture", self._FakeAPIFuture):
+            if async_call:
+                future = asyncio.run(
+                    client.optim_step_async(
+                        *([params] if keyword is None else []),
+                        **({keyword: params} if keyword else {}),
+                        emit_grad_norm_metrics="detailed",
+                    )
+                )
+            else:
+                future = client.optim_step(
+                    *([params] if keyword is None else []),
+                    **({keyword: params} if keyword else {}),
+                    emit_grad_norm_metrics="detailed",
+                )
+            assert future.result() == "api-future"
+        body = captured["request"].model_dump(exclude_none=True, mode="json")
+        assert "adam_params" not in body
+        assert body["optimizer_params"] == {
+            "type": "dimuon",
+            "learning_rate": 0.001,
+            "beta1": 0.8,
+            "grad_clip_norm": 0.0,
+            "emit_grad_norm_metrics": "detailed",
+        }
+        assert body["seq_id"] == 42
+        assert params.emit_grad_norm_metrics is False
 
     def test_default_omits_grad_norm_metrics_mode(self):
         captured = {}
@@ -1478,6 +1514,62 @@ class TestFiretitanServiceClientManagedCompat:
             svc.create_training_client(lora_rank=4, lora_init_method="nora")
         svc._ensure_managed_handle.assert_not_called()
 
+    @pytest.mark.parametrize("explicit", [False, True])
+    def test_managed_single_model_inherits_dimuon_without_rank(self, explicit: bool) -> None:
+        client = MagicMock()
+        svc = FiretitanServiceClient.from_firetitan_config(
+            api_key="test",
+            base_model="model-a",
+            lora_rank=32,
+            optimizer=types.DimuonOptimizerConfig(),
+        )
+        svc._ensure_managed_handle = MagicMock(return_value=SimpleNamespace(training_client=client))
+        assert (
+            svc.create_training_client(**({"optimizer": types.DimuonOptimizerConfig()} if explicit else {})) is client
+        )
+
+    @pytest.mark.parametrize("explicit", [False, True])
+    def test_managed_multi_model_inherits_optimizer_config(self, explicit: bool) -> None:
+        inner_service = MagicMock()
+        handle = SimpleNamespace(service_client=inner_service, training_clients=[], sampler_backend=None)
+        svc = FiretitanServiceClient.from_firetitan_config(
+            api_key="fw-key",
+            base_model="model-a",
+            max_lora_rank=32,
+            optimizer=types.DimuonOptimizerConfig(),
+        )
+        svc._ensure_managed_handle = MagicMock(return_value=handle)
+        config = types.DimuonOptimizerConfig()
+        svc.create_lora_training_client("model-a", rank=32, **({"optimizer": config} if explicit else {}))
+        assert inner_service.create_training_client.call_args.kwargs["optimizer"] == config
+
+    def test_managed_dimuon_rejects_projection_head_before_provisioning(self) -> None:
+        with pytest.raises(ValueError, match="projection head"):
+            FiretitanServiceClient.from_firetitan_config(
+                api_key="fw-key",
+                base_model="model-a",
+                max_lora_rank=32,
+                projection_head_dim=8,
+                optimizer=types.DimuonOptimizerConfig(),
+            )
+
+    @pytest.mark.parametrize("capacity", [{"lora_rank": 32}, {"max_lora_rank": 32}])
+    @pytest.mark.parametrize("trainer,model", [(None, "dimuon"), ("adamw", "dimuon"), ("dimuon", "adamw")])
+    def test_managed_rejects_conflicting_optimizer_before_provisioning(self, capacity, trainer, model) -> None:
+        svc = FiretitanServiceClient.from_firetitan_config(
+            api_key="fw-key",
+            base_model="model-a",
+            optimizer=(types.DimuonOptimizerConfig() if trainer == "dimuon" else types.AdamOptimizerConfig())
+            if trainer is not None
+            else None,
+            **capacity,
+        )
+        svc._ensure_managed_handle = MagicMock()
+        config = types.DimuonOptimizerConfig() if model == "dimuon" else types.AdamOptimizerConfig()
+        with pytest.raises(ValueError, match="must match"):
+            svc.create_training_client(lora_rank=32, optimizer=config)
+        svc._ensure_managed_handle.assert_not_called()
+
     def test_managed_multi_model_forwards_lora_init_method(self):
         inner_service = MagicMock()
         handle = SimpleNamespace(service_client=inner_service, training_clients=[], sampler_backend=None)
@@ -1545,9 +1637,7 @@ class TestFiretitanServiceClientManagedCompat:
             32,
             128,
         ]
-        assert [
-            call.kwargs["projection_head_dim"] for call in inner_service.create_training_client.call_args_list
-        ] == [
+        assert [call.kwargs["projection_head_dim"] for call in inner_service.create_training_client.call_args_list] == [
             1,
             1,
             1,
@@ -2183,9 +2273,7 @@ class TestFiretitanServiceClientManagedCompat:
         svc._cp_account_id = "test-account"
         svc.holder = SimpleNamespace(get_session_id=lambda: "ts-abc123")
         # This service created run-1, so its checkpoints route through its own session.
-        svc._training_clients = [
-            SimpleNamespace(run_id="run-1", routing_matrix_format=None, r3_store_id=None)
-        ]
+        svc._training_clients = [SimpleNamespace(run_id="run-1", routing_matrix_format=None, r3_store_id=None)]
 
         controller = FixedConcurrencyController(4)
         sampler = svc.create_sampling_client(model_path="test-account/run-1/step-1", concurrency_controller=controller)
@@ -2354,9 +2442,7 @@ class TestFiretitanServiceClientManagedCompat:
         # A session-relative name still targets this service's own session once
         # it created a model; it never binds a standalone route.
         svc = self._standalone_sampler_service()
-        svc._training_clients = [
-            SimpleNamespace(run_id="run-1", routing_matrix_format=None, r3_store_id=None)
-        ]
+        svc._training_clients = [SimpleNamespace(run_id="run-1", routing_matrix_format=None, r3_store_id=None)]
         patcher, rest_cls, _ = self._patch_sampler_route_post()
         with patcher:
             sampler = svc.create_sampling_client(model_path="step-5")
@@ -2724,9 +2810,7 @@ class TestFiretitanServiceClientManagedCompat:
         svc._fireworks_api_key = "fw_test"
         svc._cp_account_id = "test-account"
         svc.holder = SimpleNamespace(get_session_id=lambda: "ts-abc123")
-        svc._training_clients = [
-            SimpleNamespace(run_id="run-1", routing_matrix_format=None, r3_store_id=None)
-        ]
+        svc._training_clients = [SimpleNamespace(run_id="run-1", routing_matrix_format=None, r3_store_id=None)]
 
         sampler = svc.create_sampling_client(base_model="accounts/fireworks/models/qwen3p5-9b")
 
@@ -2751,9 +2835,7 @@ class TestFiretitanServiceClientManagedCompat:
         svc._fireworks_api_key = "fw_test"
         svc._cp_account_id = "test-account"
         svc.holder = SimpleNamespace(get_session_id=lambda: "ts-abc123")
-        svc._training_clients = [
-            SimpleNamespace(run_id="run-1", routing_matrix_format=None, r3_store_id=None)
-        ]
+        svc._training_clients = [SimpleNamespace(run_id="run-1", routing_matrix_format=None, r3_store_id=None)]
 
         with caplog.at_level(logging.WARNING):
             sampler = svc.create_sampling_client(base_model="accounts/fireworks/models/qwen3p5-9b")
@@ -2783,9 +2865,7 @@ class TestFiretitanServiceClientManagedCompat:
         svc._fireworks_api_key = "fw_test"
         svc._cp_account_id = None  # _resolved_account_id() degrades to None.
         svc.holder = SimpleNamespace(get_session_id=lambda: "ts-abc123")
-        svc._training_clients = [
-            SimpleNamespace(run_id="run-1", routing_matrix_format=None, r3_store_id=None)
-        ]
+        svc._training_clients = [SimpleNamespace(run_id="run-1", routing_matrix_format=None, r3_store_id=None)]
 
         with pytest.raises(ValueError, match="resolvable Fireworks"):
             svc.create_sampling_client(base_model="accounts/fireworks/models/qwen3p5-9b")
@@ -3856,9 +3936,9 @@ class TestCreateTrainingClientDuplicate:
         svc._default_user_metadata = None
         # _created_training_configs is keyed by _TrainingKey
         # (base_model, lora_rank, seed, train_mlp, train_attn, train_unembed,
-        # lora_alpha, projection_head_dim, lora_init_method);
+        # lora_alpha, projection_head_dim, lora_init_method, optimizer_family);
         # a namedtuple compares equal to the plain tuple with the same fields.
-        svc._created_training_configs = {("model-a", 0, None, True, True, True, None, None, None)}
+        svc._created_training_configs = {("model-a", 0, None, True, True, True, None, None, None, "adamw")}
 
         with pytest.raises(ValueError, match="already exists"):
             svc.create_training_client("model-a", lora_rank=0)
@@ -3871,7 +3951,7 @@ class TestCreateTrainingClientDuplicate:
         svc = FiretitanServiceClient.__new__(FiretitanServiceClient)
         svc._managed_config = None
         svc._default_user_metadata = None
-        svc._created_training_configs = {("model-a", 0, None, True, True, True, None, None, None)}
+        svc._created_training_configs = {("model-a", 0, None, True, True, True, None, None, None, "adamw")}
         svc._training_clients = []
         svc.holder = MagicMock()
         svc.holder.get_session_id.return_value = 1
@@ -3929,9 +4009,7 @@ class TestCreateTrainingClientInitMethod:
                 return False
 
         svc.holder.aclient.return_value = _ClientContext()
-        svc.holder.run_coroutine_threadsafe.side_effect = lambda coro: SimpleNamespace(
-            result=lambda: asyncio.run(coro)
-        )
+        svc.holder.run_coroutine_threadsafe.side_effect = lambda coro: SimpleNamespace(result=lambda: asyncio.run(coro))
         return svc, requests
 
     @classmethod
@@ -3939,6 +4017,41 @@ class TestCreateTrainingClientInitMethod:
         svc, requests = cls._direct_service()
         svc.create_lora_training_client("model-a", **kwargs)
         return requests[-1]
+
+    @pytest.mark.parametrize("async_call", [False, True])
+    def test_dimuon_create_wire(self, async_call: bool) -> None:
+        svc, requests = self._direct_service()
+        kwargs = dict(rank=32, optimizer=types.DimuonOptimizerConfig())
+        if async_call:
+            asyncio.run(svc.create_lora_training_client_async("model-a", **kwargs))
+        else:
+            svc.create_lora_training_client("model-a", **kwargs)
+        assert requests[-1].model_dump(exclude_none=True)["optimizer_config"] == {"type": "dimuon"}
+
+    def test_optimizer_family_is_part_of_create_identity(self) -> None:
+        svc, requests = self._direct_service()
+        svc.create_lora_training_client("model-a", rank=32)
+        assert "optimizer_config" not in requests[-1].model_dump(exclude_none=True)
+        with pytest.raises(ValueError, match="already exists"):
+            svc.create_lora_training_client("model-a", rank=32, optimizer=types.AdamOptimizerConfig())
+        svc.create_lora_training_client("model-a", rank=32, optimizer=types.DimuonOptimizerConfig())
+        assert len(requests) == 2
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            dict(rank=0),
+            dict(train_attn=False),
+            dict(train_mlp=False),
+            dict(train_unembed=False),
+            dict(projection_head_dim=8),
+        ],
+    )
+    def test_dimuon_invalid_topology_rejected_before_dispatch(self, kwargs: dict) -> None:
+        svc, requests = self._direct_service()
+        with pytest.raises(ValueError, match="DiMuon requires"):
+            svc.create_lora_training_client("model-a", optimizer=types.DimuonOptimizerConfig(), **kwargs)
+        assert not requests
 
     def test_lora_init_method_is_sent_on_create_model(self):
         request = self._create_and_capture_request(rank=16, init_method="nora")

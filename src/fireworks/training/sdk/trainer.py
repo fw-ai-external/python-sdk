@@ -20,6 +20,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from fireworks.training.sdk import types
 from fireworks.training.sdk.errors import (
     DOCS_SDK,
     CONSOLE_URL,
@@ -169,11 +170,23 @@ def _extract_job_status_message(job: dict[str, Any]) -> str:
 # name), mapped to the numeric codes the lifecycle status carrier contract
 # requires. Bounded table -- the canonical set of 17 gRPC codes.
 _GRPC_CODE_NAMES = {
-    "OK": 0, "CANCELLED": 1, "UNKNOWN": 2, "INVALID_ARGUMENT": 3,
-    "DEADLINE_EXCEEDED": 4, "NOT_FOUND": 5, "ALREADY_EXISTS": 6,
-    "PERMISSION_DENIED": 7, "RESOURCE_EXHAUSTED": 8, "FAILED_PRECONDITION": 9,
-    "ABORTED": 10, "OUT_OF_RANGE": 11, "UNIMPLEMENTED": 12, "INTERNAL": 13,
-    "UNAVAILABLE": 14, "DATA_LOSS": 15, "UNAUTHENTICATED": 16,
+    "OK": 0,
+    "CANCELLED": 1,
+    "UNKNOWN": 2,
+    "INVALID_ARGUMENT": 3,
+    "DEADLINE_EXCEEDED": 4,
+    "NOT_FOUND": 5,
+    "ALREADY_EXISTS": 6,
+    "PERMISSION_DENIED": 7,
+    "RESOURCE_EXHAUSTED": 8,
+    "FAILED_PRECONDITION": 9,
+    "ABORTED": 10,
+    "OUT_OF_RANGE": 11,
+    "UNIMPLEMENTED": 12,
+    "INTERNAL": 13,
+    "UNAVAILABLE": 14,
+    "DATA_LOSS": 15,
+    "UNAUTHENTICATED": 16,
 }
 
 
@@ -200,9 +213,7 @@ def _child_job_lifecycle_status(job: dict[str, Any]) -> _LifecycleStatus | None:
     details = status.get("details", [])
     if not isinstance(details, list):
         details = []
-    return _LifecycleStatus(
-        status={"code": code, "message": message, "details": details}
-    )
+    return _LifecycleStatus(status={"code": code, "message": message, "details": details})
 
 
 def _raise_child_job_failed_error(job_id: str, job: dict[str, Any]) -> None:
@@ -235,7 +246,6 @@ def _log_backend_warning_status(job: dict[str, Any]) -> None:
     message = _extract_job_status_message(job).strip()
     if message.startswith("Warning:"):
         logger.warning("%s", message)
-
 
 
 def _extract_job_training_config(job: dict[str, Any]) -> dict[str, Any] | None:
@@ -406,6 +416,12 @@ class TrainerJobConfig:
     rollout_deployment_name: str | None = None
     """Deployment linked to this trainer for hot-load. Requires a trusted caller."""
 
+    optimizer: types.OptimizerConfig | None = None
+    """Optimizer family fixed at trainer creation. Omitted selects AdamW.
+
+    This is a public per-trainer choice, independent of the training shape.
+    """
+
     def validate(self) -> None:
         """Self-contained pre-flight check. Call before ``_create()``.
 
@@ -415,6 +431,16 @@ class TrainerJobConfig:
         * Manual path: accepts all fields as-is.
         """
         errors: list[str] = []
+        if self.optimizer is not None and not isinstance(
+            self.optimizer, (types.AdamOptimizerConfig, types.DimuonOptimizerConfig)
+        ):
+            errors.append("optimizer requires AdamOptimizerConfig, DimuonOptimizerConfig, or None")
+        if self.optimizer is not None and self.forward_only:
+            errors.append("forward-only trainers cannot select an optimizer")
+        if isinstance(self.optimizer, types.DimuonOptimizerConfig) and (
+            self.lora_rank <= 0 or self.projection_head_dim
+        ):
+            errors.append("DiMuon requires LoRA training without a projection head")
         if not self.base_model:
             errors.append("base_model is required")
         if isinstance(self.projection_head_dim, bool) or (
@@ -598,6 +624,8 @@ class TrainerJobManager(FireworksClient):
             "dataset": "",
             "trainingConfig": training_config,
         }
+        if config.optimizer is not None:
+            training_config["optimizer"] = config.optimizer.type
         # Run-level HSDP knob, valid on both shape and manual paths.
         if config.trainer_replica_count is not None:
             payload["trainerReplicaCount"] = config.trainer_replica_count
