@@ -34,3 +34,13 @@ async def test_fragmented_large_events_preserve_bytes(delimiter: bytes, size: in
     for chunks in outputs:
         assert chunks == events
         assert all(type(chunk) is bytes for chunk in chunks)
+
+
+@pytest.mark.parametrize("size", [1, 9, 1024])
+async def test_ignores_only_leading_utf8_bom(size: int) -> None:
+    wire = "\ufeffdata: first\n\ndata: still\ufeffhere\n\n".encode()
+    fragments = _Fragments(wire=wire, size=size)
+    assert [event.data async for event in _SSEDecoder().aiter_events(fragments)] == [
+        "first",
+        "still\ufeffhere",
+    ]

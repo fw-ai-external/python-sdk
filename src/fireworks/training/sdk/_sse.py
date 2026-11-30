@@ -96,9 +96,11 @@ class _SSEDecoder:
 
     async def aiter_events(self, response: Any) -> Any:
         """Yield :class:`_SSEEvent` objects from an ``httpx.Response``."""
+        encoding = "utf-8-sig"
         async for chunk in self._aiter_chunks(response):
             for raw_line in chunk.splitlines():
-                line = raw_line.decode("utf-8")
+                line = raw_line.decode(encoding)
+                encoding = "utf-8"
                 event = self._decode_line(line)
                 if event is not None:
                     yield event
