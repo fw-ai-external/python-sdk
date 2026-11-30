@@ -95,6 +95,7 @@ from fireworks.training.sdk._core.lib.public_interfaces.service_client import Se
 from fireworks.training.sdk._core.lib.public_interfaces.training_client import (
     TrainingClient,
     _admit_call,
+    _resolve_optim_params,
     combine_fwd_bwd_output_results,
 )
 
@@ -897,6 +898,7 @@ class _TrainingKey(NamedTuple):
     lora_alpha: int | None
     projection_head_dim: int | None
     lora_init_method: str | None
+    optimizer_family: str = "adamw"
 
 
 class _MappedAPIFuture(APIFuture[T]):
@@ -1430,7 +1432,11 @@ def _routing_matrices_wire_bytes(model_input: types.ModelInput) -> int:
     references = getattr(model_input, "routing_references", None)
     if references is None:
         return 0
-    return len(json.dumps({"routing_matrix_format": "parquet_v1", "routing_references": references}, separators=(",", ":")).encode())
+    return len(
+        json.dumps(
+            {"routing_matrix_format": "parquet_v1", "routing_references": references}, separators=(",", ":")
+        ).encode()
+    )
 
 
 def _sampling_references_wire_bytes(model_input: types.ModelInput) -> int:
@@ -2073,11 +2079,13 @@ class FiretitanTrainingClient(TrainingClient):
     @_admit_call
     def optim_step(
         self,
-        adam_params: types.AdamParams,
+        optim_params: types.OptimParams | None = None,
         grad_accumulation_normalization: GradAccNormalization | str | None = None,
         emit_grad_norm_metrics: GradNormMetricsMode | bool | str | None = None,
+        *,
+        adam_params: types.OptimParams | None = None,
     ):
-        """Update model parameters using Adam optimizer.
+        """Update model parameters using AdamW or DiMuon.
 
         Extends the base ``optim_step`` with ``grad_accumulation_normalization``
         to normalize accumulated gradients before clipping and stepping, and
@@ -2092,7 +2100,8 @@ class FiretitanTrainingClient(TrainingClient):
         this as ``None`` to avoid double-normalization.
 
         Args:
-            adam_params: Adam optimizer parameters.
+            optim_params: AdamParams or DimuonParams matching the model optimizer.
+            adam_params: Legacy keyword alias; cannot be combined with optim_params.
             grad_accumulation_normalization: Server-side normalization mode.
                 ``None``: no normalization (default, safe for pre-normalized losses).
                 ``GradAccNormalization.NUM_LOSS_TOKENS``: per-token mean
@@ -2106,6 +2115,7 @@ class FiretitanTrainingClient(TrainingClient):
                 ``True``/``GradNormMetricsMode.BASIC``: global/RMS metrics only.
                 ``GradNormMetricsMode.DETAILED``: global/RMS plus bucket metrics.
         """
+        adam_params = _resolve_optim_params(optim_params, adam_params)
         extra_body: dict = {}
         normalization_value = _grad_accumulation_normalization_value(grad_accumulation_normalization)
         if normalization_value is not None:
@@ -2120,7 +2130,8 @@ class FiretitanTrainingClient(TrainingClient):
 
             async def _send():
                 request = types.OptimStepRequest(
-                    adam_params=adam_params,
+                    adam_params=adam_params if isinstance(adam_params, types.AdamParams) else None,
+                    optimizer_params=adam_params if isinstance(adam_params, types.DimuonParams) else None,
                     model_id=self._guaranteed_model_id(),
                     seq_id=request_id + 1,
                 )
@@ -2145,12 +2156,15 @@ class FiretitanTrainingClient(TrainingClient):
 
     async def optim_step_async(
         self,
-        adam_params: types.AdamParams,
+        optim_params: types.OptimParams | None = None,
         grad_accumulation_normalization: GradAccNormalization | str | None = None,
         emit_grad_norm_metrics: GradNormMetricsMode | bool | str | None = None,
+        *,
+        adam_params: types.OptimParams | None = None,
     ) -> APIFuture[types.OptimStepResponse]:
         return self.optim_step(
-            adam_params,
+            optim_params,
+            adam_params=adam_params,
             grad_accumulation_normalization=grad_accumulation_normalization,
             emit_grad_norm_metrics=emit_grad_norm_metrics,
         )
@@ -2586,11 +2600,19 @@ class FiretitanTrainingClient(TrainingClient):
             model_input = datum.model_input
             if getattr(model_input, "routing_matrices", None) is not None:
                 raise ValueError("Inline routing matrices are unsupported; use shared-storage references")
-            for field in ("routing_references", "top_sampling_references", "sampling_mask_references", "sample_extra_references"):
+            for field in (
+                "routing_references",
+                "top_sampling_references",
+                "sampling_mask_references",
+                "sample_extra_references",
+            ):
                 raw = getattr(model_input, field, None)
                 if raw is None:
                     continue
-                if field == "routing_references" and getattr(model_input, "routing_matrix_format", None) != "parquet_v1":
+                if (
+                    field == "routing_references"
+                    and getattr(model_input, "routing_matrix_format", None) != "parquet_v1"
+                ):
                     raise ValueError("R3 references require the shared-storage format")
                 if not self.r3_store_id:
                     raise ValueError(f"{field} require trainer shared storage")
@@ -3401,9 +3423,7 @@ class FiretitanServiceClient(ServiceClient):
             raise ValueError("release_channel is only supported for serverless training")
         if serverless:
             headers = dict(kwargs.get("default_headers") or {})
-            channel_header_names = [
-                name for name in headers if name.lower() == TRAINING_RELEASE_CHANNEL_HEADER.lower()
-            ]
+            channel_header_names = [name for name in headers if name.lower() == TRAINING_RELEASE_CHANNEL_HEADER.lower()]
             if release_channel is None and not channel_header_names:
                 release_channel = os.environ.get(TRAINING_RELEASE_CHANNEL_ENV)
             if release_channel is not None:
@@ -4224,6 +4244,7 @@ class FiretitanServiceClient(ServiceClient):
         user_metadata: dict[str, str] | None = None,
         projection_head_dim: int | None = None,
         lora_init_method: str | None = None,
+        optimizer: types.OptimizerConfig | None = None,
     ) -> FiretitanTrainingClient:
         """Create a FiretitanTrainingClient (full-param or LoRA).
 
@@ -4234,10 +4255,33 @@ class FiretitanServiceClient(ServiceClient):
         ``"kaiming"`` (standard LoRA) or ``"nora"`` (NoRA-init: Kaiming A with
         each input column L2-normalized over the rank). ``None`` keeps the
         backend default (``"kaiming"``). Ignored for full-parameter training.
+        ``optimizer`` selects AdamW (default) or DiMuon. Dedicated
+        trainers must launch the same optimizer family. Managed services select
+        it with ``from_firetitan_config(optimizer=DimuonOptimizerConfig())``; model clients
+        inherit that choice unless explicitly supplied.
         Advanced feature: ``projection_head_dim`` adds a train-only projection
         to the dedicated trainer's language-model output contract. Its dimension
         is fixed when the service is built and sampler export is unsupported.
         """
+        if optimizer is not None and not isinstance(
+            optimizer, (types.AdamOptimizerConfig, types.DimuonOptimizerConfig)
+        ):
+            raise TypeError("optimizer requires AdamOptimizerConfig or DimuonOptimizerConfig")
+        if self._managed_config is not None:
+            trainer_optimizer = getattr(self._managed_config, "optimizer", None) or types.AdamOptimizerConfig()
+            if optimizer is None:
+                optimizer = getattr(self._managed_config, "optimizer", None)
+            elif optimizer is not None and optimizer.type != trainer_optimizer.type:
+                raise ValueError(
+                    "Model optimizer must match optimizer selected when the managed trainer was configured"
+                )
+        # Single-model managed services already validated their configured model
+        # topology; calls return that model and may omit its rank.
+        if isinstance(optimizer, types.DimuonOptimizerConfig) and (
+            self._managed_config is None or self._managed_config.max_lora_rank is not None
+        ):
+            if lora_rank <= 0 or not train_mlp or not train_attn or not train_unembed or projection_head_dim:
+                raise ValueError("DiMuon requires LoRA with all adapter categories enabled and no projection head")
         if isinstance(projection_head_dim, bool) or (
             projection_head_dim is not None and not isinstance(projection_head_dim, int)
         ):
@@ -4249,6 +4293,8 @@ class FiretitanServiceClient(ServiceClient):
         managed_config = self._managed_config
         if managed_config is not None and managed_config.max_lora_rank is not None:
             configured_projection_head_dim = managed_config.projection_head_dim
+            if isinstance(optimizer, types.DimuonOptimizerConfig) and configured_projection_head_dim:
+                raise ValueError("DiMuon does not support a managed service with a projection head")
             if projection_head_dim is not None and projection_head_dim != configured_projection_head_dim:
                 raise ValueError(
                     "projection_head_dim is fixed when a managed service is configured; "
@@ -4281,6 +4327,8 @@ class FiretitanServiceClient(ServiceClient):
                     "lora_init_method": lora_init_method,
                     "user_metadata": self._user_metadata(user_metadata),
                 }
+                if optimizer is not None:
+                    create_model_kwargs["optimizer"] = optimizer
                 if configured_projection_head_dim is not None:
                     create_model_kwargs["projection_head_dim"] = configured_projection_head_dim
                 training_client = managed_handle.service_client.create_training_client(**create_model_kwargs)
@@ -4332,6 +4380,7 @@ class FiretitanServiceClient(ServiceClient):
             effective_alpha,
             projection_head_dim,
             (effective_init_method or DEFAULT_LORA_INIT_METHOD) if lora_rank > 0 else None,
+            optimizer.type if optimizer is not None else "adamw",
         )
         if config_key in self._created_training_configs and not getattr(
             self, "_allow_duplicate_training_configs", False
@@ -4366,6 +4415,7 @@ class FiretitanServiceClient(ServiceClient):
                         lora_config=lora_config,
                         projection_head_dim=projection_head_dim,
                         user_metadata=self._user_metadata(user_metadata),
+                        **({"optimizer_config": optimizer} if optimizer is not None else {}),
                     ),
                 )
             return await _APIFuture(
@@ -4417,6 +4467,7 @@ class FiretitanServiceClient(ServiceClient):
         user_metadata: dict[str, str] | None = None,
         projection_head_dim: int | None = None,
         init_method: str | None = None,
+        optimizer: types.OptimizerConfig | None = None,
     ) -> FiretitanTrainingClient:
         """Tinker-compatible LoRA factory name.
 
@@ -4436,6 +4487,7 @@ class FiretitanServiceClient(ServiceClient):
             user_metadata=user_metadata,
             projection_head_dim=projection_head_dim,
             lora_init_method=init_method,
+            **({"optimizer": optimizer} if optimizer is not None else {}),
         )
 
     async def create_lora_training_client_async(
@@ -4450,6 +4502,7 @@ class FiretitanServiceClient(ServiceClient):
         user_metadata: dict[str, str] | None = None,
         projection_head_dim: int | None = None,
         init_method: str | None = None,
+        optimizer: types.OptimizerConfig | None = None,
     ) -> FiretitanTrainingClient:
         return await asyncio.to_thread(
             self.create_lora_training_client,
@@ -4463,6 +4516,7 @@ class FiretitanServiceClient(ServiceClient):
             user_metadata=user_metadata,
             projection_head_dim=projection_head_dim,
             init_method=init_method,
+            **({"optimizer": optimizer} if optimizer is not None else {}),
         )
 
     def _managed_config_for_resume(self) -> Any | None:
@@ -4506,6 +4560,7 @@ class FiretitanServiceClient(ServiceClient):
         user_metadata: dict[str, str] | None = None,
         weights_access_token: str | None = None,
         projection_head_dim: int | None = None,
+        optimizer: types.OptimizerConfig | None = None,
     ) -> FiretitanTrainingClient:
         """Resume from a DCP checkpoint path returned by ``save_state``.
 
@@ -4515,6 +4570,10 @@ class FiretitanServiceClient(ServiceClient):
         with a fresh optimizer is intended. Projection-bearing checkpoints
         must be recreated with the same ``projection_head_dim``.
         """
+        if optimizer is not None and not isinstance(
+            optimizer, (types.AdamOptimizerConfig, types.DimuonOptimizerConfig)
+        ):
+            raise TypeError("optimizer requires AdamOptimizerConfig or DimuonOptimizerConfig")
         self._reject_weights_access_token("create_training_client_from_state", weights_access_token)
         managed_config = self._managed_config_for_resume()
         if managed_config is None:
@@ -4523,6 +4582,7 @@ class FiretitanServiceClient(ServiceClient):
                 weights_info,
                 user_metadata=user_metadata,
                 projection_head_dim=projection_head_dim,
+                **({"optimizer": optimizer} if optimizer is not None else {}),
             )
             training_client.load_state(path).result()
             return training_client
@@ -4530,6 +4590,11 @@ class FiretitanServiceClient(ServiceClient):
         training_client = self.create_lora_training_client(
             base_model=managed_config.base_model,
             rank=managed_config.lora_rank,
+            **(
+                {"optimizer": optimizer or getattr(managed_config, "optimizer", None)}
+                if (optimizer or getattr(managed_config, "optimizer", None)) is not None
+                else {}
+            ),
             seed=managed_config.seed,
             train_unembed=managed_config.train_unembed,
             train_mlp=managed_config.train_mlp,
@@ -4550,7 +4615,12 @@ class FiretitanServiceClient(ServiceClient):
         user_metadata: dict[str, str] | None = None,
         weights_access_token: str | None = None,
         projection_head_dim: int | None = None,
+        optimizer: types.OptimizerConfig | None = None,
     ) -> FiretitanTrainingClient:
+        if optimizer is not None and not isinstance(
+            optimizer, (types.AdamOptimizerConfig, types.DimuonOptimizerConfig)
+        ):
+            raise TypeError("optimizer requires AdamOptimizerConfig or DimuonOptimizerConfig")
         self._reject_weights_access_token("create_training_client_from_state_async", weights_access_token)
         managed_config = self._managed_config_for_resume()
         if managed_config is None:
@@ -4560,11 +4630,17 @@ class FiretitanServiceClient(ServiceClient):
                 weights_info,
                 user_metadata=user_metadata,
                 projection_head_dim=projection_head_dim,
+                **({"optimizer": optimizer} if optimizer is not None else {}),
             )
         else:
             training_client = await self.create_lora_training_client_async(
                 base_model=managed_config.base_model,
                 rank=managed_config.lora_rank,
+                **(
+                    {"optimizer": optimizer or getattr(managed_config, "optimizer", None)}
+                    if (optimizer or getattr(managed_config, "optimizer", None)) is not None
+                    else {}
+                ),
                 seed=managed_config.seed,
                 train_unembed=managed_config.train_unembed,
                 train_mlp=managed_config.train_mlp,
@@ -4599,6 +4675,11 @@ class FiretitanServiceClient(ServiceClient):
                 weights_info,
                 user_metadata=user_metadata,
                 projection_head_dim=projection_head_dim,
+                **(
+                    {"optimizer": weights_info.optimizer_config}
+                    if getattr(weights_info, "optimizer_config", None) is not None
+                    else {}
+                ),
             )
             training_client.load_state_with_optimizer(path).result()
             return training_client
@@ -4606,6 +4687,11 @@ class FiretitanServiceClient(ServiceClient):
         training_client = self.create_lora_training_client(
             base_model=managed_config.base_model,
             rank=managed_config.lora_rank,
+            **(
+                {"optimizer": getattr(managed_config, "optimizer", None)}
+                if getattr(managed_config, "optimizer", None) is not None
+                else {}
+            ),
             seed=managed_config.seed,
             train_unembed=managed_config.train_unembed,
             train_mlp=managed_config.train_mlp,
@@ -4639,11 +4725,21 @@ class FiretitanServiceClient(ServiceClient):
                 weights_info,
                 user_metadata=user_metadata,
                 projection_head_dim=projection_head_dim,
+                **(
+                    {"optimizer": weights_info.optimizer_config}
+                    if getattr(weights_info, "optimizer_config", None) is not None
+                    else {}
+                ),
             )
         else:
             training_client = await self.create_lora_training_client_async(
                 base_model=managed_config.base_model,
                 rank=managed_config.lora_rank,
+                **(
+                    {"optimizer": getattr(managed_config, "optimizer", None)}
+                    if getattr(managed_config, "optimizer", None) is not None
+                    else {}
+                ),
                 seed=managed_config.seed,
                 train_unembed=managed_config.train_unembed,
                 train_mlp=managed_config.train_mlp,
@@ -4666,6 +4762,7 @@ class FiretitanServiceClient(ServiceClient):
         *,
         user_metadata: dict[str, str] | None = None,
         projection_head_dim: int | None = None,
+        optimizer: types.OptimizerConfig | None = None,
     ) -> FiretitanTrainingClient:
         if projection_head_dim is None:
             projection_head_dim = getattr(weights_info, "projection_head_dim", None)
@@ -4679,12 +4776,14 @@ class FiretitanServiceClient(ServiceClient):
                 train_attn=weights_info.train_attn if weights_info.train_attn is not None else True,
                 user_metadata=user_metadata,
                 projection_head_dim=projection_head_dim,
+                **({"optimizer": optimizer} if optimizer is not None else {}),
             )
         return self.create_training_client(
             base_model=weights_info.base_model,
             lora_rank=0,
             user_metadata=user_metadata,
             projection_head_dim=projection_head_dim,
+            **({"optimizer": optimizer} if optimizer is not None else {}),
         )
 
     async def _create_training_client_from_weights_info_async(
@@ -4693,6 +4792,7 @@ class FiretitanServiceClient(ServiceClient):
         *,
         user_metadata: dict[str, str] | None = None,
         projection_head_dim: int | None = None,
+        optimizer: types.OptimizerConfig | None = None,
     ) -> FiretitanTrainingClient:
         if projection_head_dim is None:
             projection_head_dim = getattr(weights_info, "projection_head_dim", None)
@@ -4706,12 +4806,14 @@ class FiretitanServiceClient(ServiceClient):
                 train_attn=weights_info.train_attn if weights_info.train_attn is not None else True,
                 user_metadata=user_metadata,
                 projection_head_dim=projection_head_dim,
+                **({"optimizer": optimizer} if optimizer is not None else {}),
             )
         return self.create_training_client(
             base_model=weights_info.base_model,
             lora_rank=0,
             user_metadata=user_metadata,
             projection_head_dim=projection_head_dim,
+            **({"optimizer": optimizer} if optimizer is not None else {}),
         )
 
     def create_base_training_client(
@@ -5046,9 +5148,7 @@ class FiretitanServiceClient(ServiceClient):
             )
 
         ready = deploy_mgr.wait_for_ready(resolved_config.deployment_id, timeout_s=timeout_s)
-        model = (
-            ready.inference_model or f"accounts/{deploy_mgr.account_id}/deployments/{resolved_config.deployment_id}"
-        )
+        model = ready.inference_model or f"accounts/{deploy_mgr.account_id}/deployments/{resolved_config.deployment_id}"
         return self.create_deployment_sampler_for_model(
             model,
             tokenizer=tokenizer,

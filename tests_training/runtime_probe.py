@@ -40,7 +40,7 @@ def shape(cls: type) -> dict[str, Any]:
     return methods
 
 
-def wire_probe(route: str, comms: str) -> list[dict[str, Any]]:
+def wire_probe(route: str, comms: str, *, dimuon: bool = False) -> list[dict[str, Any]]:
     prefix = "/training/v1/serverless" if route == "serverless" else "/training/v1/rlorTrainerJobs/test/trainer"
     calls = []
     pending = {}
@@ -95,7 +95,12 @@ def wire_probe(route: str, comms: str) -> list[dict[str, Any]]:
         )
     service._resolved_account_id = lambda: "test"
     try:
-        client = service.create_training_client(base_model="test/model", lora_rank=8, seed=42)
+        client = service.create_training_client(
+            base_model="test/model",
+            lora_rank=8,
+            seed=42,
+            **({"optimizer": types.DimuonOptimizerConfig()} if dimuon else {}),
+        )
         client.session_id = "deadbeef"
         datum = types.Datum(
             model_input=types.ModelInput.from_ints([1, 2]),
@@ -109,7 +114,8 @@ def wire_probe(route: str, comms: str) -> list[dict[str, Any]]:
         config = {"clip_eps": 0.2, "target_logprob_support": "full_vocabulary", "use_unbiased_estimator": True}
         client.forward([datum], "ppo", config).result(timeout=5)
         client.forward_backward([datum], "ppo", config).result(timeout=5)
-        client.optim_step(types.AdamParams(learning_rate=1e-5, emit_grad_norm_metrics="detailed")).result(timeout=5)
+        params_type = types.DimuonParams if dimuon else types.AdamParams
+        client.optim_step(params_type(learning_rate=1e-5, emit_grad_norm_metrics="detailed")).result(timeout=5)
         client.save_state("state", timeout=5).result(timeout=5)
         client.load_state("state").result(timeout=5)
         client.save_weights_for_sampler_ext("sampler", checkpoint_type="base")

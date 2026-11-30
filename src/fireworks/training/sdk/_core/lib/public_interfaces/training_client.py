@@ -77,6 +77,17 @@ def _admit_call(method: Callable[..., T]) -> Callable[..., T]:
     return admitted
 
 
+def _resolve_optim_params(
+    optim_params: types.OptimParams | None, adam_params: types.OptimParams | None
+) -> types.OptimParams:
+    if optim_params is not None and adam_params is not None:
+        raise ValueError("Pass optim_params or legacy adam_params, not both")
+    params = optim_params if optim_params is not None else adam_params
+    if not isinstance(params, (types.AdamParams, types.DimuonParams)):
+        raise TypeError("optim_step requires AdamParams or DimuonParams")
+    return params
+
+
 class TrainingClient(TelemetryProvider):
     """Client for training ML models with forward/backward passes and optimization.
 
@@ -319,9 +330,7 @@ class TrainingClient(TelemetryProvider):
 
             async def _send_request(request_id: int, data: List[types.Datum]):
                 request = types.ForwardRequest(
-                    forward_input=types.ForwardBackwardInput(
-                        data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config
-                    ),
+                    forward_input=types.ForwardBackwardInput(data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config),
                     model_id=self._guaranteed_model_id(),
                     seq_id=request_id + 1,
                 )
@@ -432,9 +441,7 @@ class TrainingClient(TelemetryProvider):
                 with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
                     return await client.training.forward_backward(request=request)
 
-            async def _submit_chunk(
-                request_id: int, data: List[types.Datum]
-            ) -> APIFuture[types.ForwardBackwardOutput]:
+            async def _submit_chunk(request_id: int, data: List[types.Datum]) -> APIFuture[types.ForwardBackwardOutput]:
                 try:
                     turn_min = min_rid if parallel else request_id
                     turn_max = max_rid if parallel else None
@@ -651,8 +658,10 @@ class TrainingClient(TelemetryProvider):
         return forward_data
 
     @_admit_call
-    def optim_step(self, adam_params: types.AdamParams) -> APIFuture[types.OptimStepResponse]:
-        """Update model parameters using Adam optimizer.
+    def optim_step(
+        self, optim_params: types.OptimParams | None = None, *, adam_params: types.OptimParams | None = None
+    ) -> APIFuture[types.OptimStepResponse]:
+        """Update model parameters using the optimizer selected at creation.
 
         The Adam optimizer used by tinker is identical
         to [torch.optim.AdamW](https://docs.pytorch.org/docs/stable/generated/torch.optim.AdamW.html).
@@ -660,7 +669,8 @@ class TrainingClient(TelemetryProvider):
 
 
         Args:
-        - `adam_params`: Adam optimizer parameters (learning_rate, betas, eps, weight_decay)
+        - `optim_params`: AdamParams or DimuonParams matching the model.
+        - `adam_params`: Legacy keyword alias; do not pass both.
 
         Returns:
         - `APIFuture` containing optimizer step response
@@ -678,6 +688,7 @@ class TrainingClient(TelemetryProvider):
         optim_result = await optim_future
         ```
         """
+        params = _resolve_optim_params(optim_params, adam_params)
         request_id = self._get_request_id()
 
         @capture_exceptions(fatal=True)
@@ -686,7 +697,8 @@ class TrainingClient(TelemetryProvider):
 
             async def _send_request():
                 request = types.OptimStepRequest(
-                    adam_params=adam_params,
+                    adam_params=params if isinstance(params, types.AdamParams) else None,
+                    optimizer_params=params if isinstance(params, types.DimuonParams) else None,
                     model_id=self._guaranteed_model_id(),
                     seq_id=request_id + 1,
                 )
@@ -708,9 +720,11 @@ class TrainingClient(TelemetryProvider):
 
         return self._submit_operation(_optim_step_async())
 
-    async def optim_step_async(self, adam_params: types.AdamParams) -> APIFuture[types.OptimStepResponse]:
+    async def optim_step_async(
+        self, optim_params: types.OptimParams | None = None, *, adam_params: types.OptimParams | None = None
+    ) -> APIFuture[types.OptimStepResponse]:
         """Async version of optim_step."""
-        return self.optim_step(adam_params)
+        return self.optim_step(optim_params, adam_params=adam_params)
 
     @_admit_call
     def save_state(

@@ -326,3 +326,28 @@ Replay requires `sampling_mask`; top-k-only files are rejected.
 
 Use this layer directly when building your own algorithm loop, or use the
 standalone cookbook repo for ready-to-run training recipes.
+
+## DiMuon optimizer
+
+A compatible dedicated LoRA shape supports both optimizers. Select the family
+when provisioning the trainer with
+`FiretitanServiceClient.from_firetitan_config(..., optimizer=sdk.DimuonOptimizerConfig())` or
+`optimizer=sdk.AdamOptimizerConfig()`. Omitting this field defaults to AdamW. Both `max_lora_rank`
+and the eager `lora_rank` path support this selection; managed model clients
+inherit it. An explicit model `optimizer` must match the trainer.
+
+Call `client.optim_step(optim_params=sdk.DimuonParams(learning_rate=1e-3, beta1=0.9)).result()`
+for DiMuon, or use `AdamParams` for AdamW. Sync and async methods support the
+same types. This requires the public trainer-job `training_config.optimizer` field in the
+control plane; the choice is fixed for each trainer and does not modify the
+shared shape. Reattaching verifies the requested family against the authoritative
+persisted `training_config.optimizer`; missing or empty legacy values mean
+AdamW. Legacy optimizer flags in `extra_args` never override the typed field,
+and a mismatch fails before model creation.
+
+DiMuon requires all LoRA categories enabled and no DoRA or projection head.
+Resume only compatible checkpoints; managed resume preserves the trainer
+family. Serverless full-state resume
+uses recorded checkpoint optimizer identity; weights-only resume can select a
+fresh typed `optimizer=` and otherwise defaults to AdamW. Legacy checkpoints
+without identity require explicit client creation and state loading.
