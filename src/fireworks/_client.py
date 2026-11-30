@@ -25,6 +25,7 @@ from ._utils import (
     get_async_library,
 )
 from ._compat import cached_property
+from ._models import FinalRequestOptions
 from ._version import __version__
 from ._streaming import Stream as Stream, AsyncStream as AsyncStream
 from ._exceptions import APIStatusError, FireworksError
@@ -32,6 +33,11 @@ from ._base_client import (
     DEFAULT_MAX_RETRIES,
     SyncAPIClient,
     AsyncAPIClient,
+)
+from .lib.workload_identity import (
+    WorkloadIdentity,
+    WorkloadIdentityAuth,
+    token_exchange_url_for,
 )
 
 if TYPE_CHECKING:
@@ -108,11 +114,14 @@ class Fireworks(SyncAPIClient):
     # client options
     api_key: str
     account_id: str | None
+    _workload_identity_auth: WorkloadIdentityAuth | None
 
     def __init__(
         self,
         *,
         api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
+        token_exchange_url: str | None = None,
         account_id: str | None = None,
         base_url: str | httpx.URL | None = None,
         timeout: float | Timeout | None | NotGiven = not_given,
@@ -139,13 +148,15 @@ class Fireworks(SyncAPIClient):
         - `api_key` from `FIREWORKS_API_KEY`
         - `account_id` from `FIREWORKS_ACCOUNT_ID`
         """
-        if api_key is None:
+        if api_key is not None and workload_identity is not None:
+            raise FireworksError("The api_key and workload_identity client options are mutually exclusive")
+        if api_key is None and workload_identity is None:
             api_key = os.environ.get("FIREWORKS_API_KEY")
-        if api_key is None:
+        if api_key is None and workload_identity is None:
             raise FireworksError(
                 "The api_key client option must be set either by passing api_key to the client or by setting the FIREWORKS_API_KEY environment variable"
             )
-        self.api_key = api_key
+        self.api_key = api_key or ""
 
         if account_id is None:
             account_id = os.environ.get("FIREWORKS_ACCOUNT_ID")
@@ -156,6 +167,8 @@ class Fireworks(SyncAPIClient):
         self._base_url_overridden = base_url is not None
         if base_url is None:
             base_url = f"https://api.fireworks.ai"
+
+        self._token_exchange_url = token_exchange_url
 
         custom_headers_env = os.environ.get("FIREWORKS_CUSTOM_HEADERS")
         if custom_headers_env is not None:
@@ -176,6 +189,16 @@ class Fireworks(SyncAPIClient):
             custom_query=default_query,
             _strict_response_validation=_strict_response_validation,
         )
+
+        if isinstance(workload_identity, WorkloadIdentityAuth) or workload_identity is None:
+            self._workload_identity_auth = workload_identity
+        else:
+            self._workload_identity_auth = WorkloadIdentityAuth(
+                workload_identity=workload_identity,
+                token_exchange_url=token_exchange_url or token_exchange_url_for(base_url),
+                http_client=self._client,
+                max_retries=max_retries,
+            )
 
         self._default_stream_cls = Stream
 
@@ -321,8 +344,16 @@ class Fireworks(SyncAPIClient):
     @property
     @override
     def auth_headers(self) -> dict[str, str]:
+        if self._workload_identity_auth is not None:
+            return {"Authorization": f"Bearer {self._workload_identity_auth.get_token()}"}
         api_key = self.api_key
         return {"Authorization": f"Bearer {api_key}"}
+
+    @override
+    def _should_retry(self, response: httpx.Response) -> bool:
+        if response.status_code == 401 and self._workload_identity_auth is not None:
+            return self._workload_identity_auth.handle_rejection(response)
+        return super()._should_retry(response)
 
     @property
     @override
@@ -337,6 +368,8 @@ class Fireworks(SyncAPIClient):
         self,
         *,
         api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
+        token_exchange_url: str | None = None,
         account_id: str | None = None,
         base_url: str | httpx.URL | None = None,
         timeout: float | Timeout | None | NotGiven = not_given,
@@ -369,11 +402,16 @@ class Fireworks(SyncAPIClient):
         elif set_default_query is not None:
             params = set_default_query
 
+        if api_key is None and workload_identity is None:
+            workload_identity = self._workload_identity_auth
+
         http_client = http_client or self._client
         client = self.__class__(
-            api_key=api_key or self.api_key,
+            api_key=api_key or (None if workload_identity is not None else self.api_key),
+            workload_identity=workload_identity,
+            token_exchange_url=token_exchange_url or self._token_exchange_url,
             account_id=account_id or self.account_id,
-            base_url=base_url or self.base_url,
+            base_url=base_url or (self.base_url if self._base_url_overridden else None),
             timeout=self.timeout if isinstance(timeout, NotGiven) else timeout,
             http_client=http_client,
             max_retries=max_retries if is_given(max_retries) else self.max_retries,
@@ -435,11 +473,14 @@ class AsyncFireworks(AsyncAPIClient):
     # client options
     api_key: str
     account_id: str | None
+    _workload_identity_auth: WorkloadIdentityAuth | None
 
     def __init__(
         self,
         *,
         api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
+        token_exchange_url: str | None = None,
         account_id: str | None = None,
         base_url: str | httpx.URL | None = None,
         timeout: float | Timeout | None | NotGiven = not_given,
@@ -466,13 +507,15 @@ class AsyncFireworks(AsyncAPIClient):
         - `api_key` from `FIREWORKS_API_KEY`
         - `account_id` from `FIREWORKS_ACCOUNT_ID`
         """
-        if api_key is None:
+        if api_key is not None and workload_identity is not None:
+            raise FireworksError("The api_key and workload_identity client options are mutually exclusive")
+        if api_key is None and workload_identity is None:
             api_key = os.environ.get("FIREWORKS_API_KEY")
-        if api_key is None:
+        if api_key is None and workload_identity is None:
             raise FireworksError(
                 "The api_key client option must be set either by passing api_key to the client or by setting the FIREWORKS_API_KEY environment variable"
             )
-        self.api_key = api_key
+        self.api_key = api_key or ""
 
         if account_id is None:
             account_id = os.environ.get("FIREWORKS_ACCOUNT_ID")
@@ -483,6 +526,8 @@ class AsyncFireworks(AsyncAPIClient):
         self._base_url_overridden = base_url is not None
         if base_url is None:
             base_url = f"https://api.fireworks.ai"
+
+        self._token_exchange_url = token_exchange_url
 
         custom_headers_env = os.environ.get("FIREWORKS_CUSTOM_HEADERS")
         if custom_headers_env is not None:
@@ -503,6 +548,16 @@ class AsyncFireworks(AsyncAPIClient):
             custom_query=default_query,
             _strict_response_validation=_strict_response_validation,
         )
+
+        if isinstance(workload_identity, WorkloadIdentityAuth) or workload_identity is None:
+            self._workload_identity_auth = workload_identity
+        else:
+            self._workload_identity_auth = WorkloadIdentityAuth(
+                workload_identity=workload_identity,
+                token_exchange_url=token_exchange_url or token_exchange_url_for(base_url),
+                async_http_client=self._client,
+                max_retries=max_retries,
+            )
 
         self._default_stream_cls = AsyncStream
 
@@ -645,11 +700,26 @@ class AsyncFireworks(AsyncAPIClient):
     def qs(self) -> Querystring:
         return Querystring(array_format="comma")
 
+    @override
+    async def _prepare_options(self, options: FinalRequestOptions) -> FinalRequestOptions:
+        if self._workload_identity_auth is not None:
+            await self._workload_identity_auth.get_token_async()
+        return await super()._prepare_options(options)
+
     @property
     @override
     def auth_headers(self) -> dict[str, str]:
+        if self._workload_identity_auth is not None:
+            auth = self._workload_identity_auth
+            return {"Authorization": f"Bearer {auth.cached_token() or auth.get_token()}"}
         api_key = self.api_key
         return {"Authorization": f"Bearer {api_key}"}
+
+    @override
+    def _should_retry(self, response: httpx.Response) -> bool:
+        if response.status_code == 401 and self._workload_identity_auth is not None:
+            return self._workload_identity_auth.handle_rejection(response)
+        return super()._should_retry(response)
 
     @property
     @override
@@ -664,6 +734,8 @@ class AsyncFireworks(AsyncAPIClient):
         self,
         *,
         api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
+        token_exchange_url: str | None = None,
         account_id: str | None = None,
         base_url: str | httpx.URL | None = None,
         timeout: float | Timeout | None | NotGiven = not_given,
@@ -696,11 +768,16 @@ class AsyncFireworks(AsyncAPIClient):
         elif set_default_query is not None:
             params = set_default_query
 
+        if api_key is None and workload_identity is None:
+            workload_identity = self._workload_identity_auth
+
         http_client = http_client or self._client
         client = self.__class__(
-            api_key=api_key or self.api_key,
+            api_key=api_key or (None if workload_identity is not None else self.api_key),
+            workload_identity=workload_identity,
+            token_exchange_url=token_exchange_url or self._token_exchange_url,
             account_id=account_id or self.account_id,
-            base_url=base_url or self.base_url,
+            base_url=base_url or (self.base_url if self._base_url_overridden else None),
             timeout=self.timeout if isinstance(timeout, NotGiven) else timeout,
             http_client=http_client,
             max_retries=max_retries if is_given(max_retries) else self.max_retries,
