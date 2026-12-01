@@ -1977,8 +1977,9 @@ class FiretitanTrainingClient(TrainingClient):
                 f"loss_fn_config.score_centering requires loss_fn='reinforce', got {loss_fn!r}; score centering "
                 "replaces the importance ratio, so other policy losses cannot use it"
             )
-        if loss_fn != "reinforce" and "sampler_kl_coeff" in config:
-            raise ValueError("sampler_kl_coeff requires loss_fn='reinforce'")
+        for key in ("sampler_kl_coeff", "sampler_kl_estimator", "sampler_kl_mc_draws"):
+            if loss_fn != "reinforce" and key in config:
+                raise ValueError(f"{key} requires loss_fn='reinforce'")
         if loss_fn == "reinforce":
             if not getattr(self, "supports_reinforce", False):
                 raise ValueError("Trainer does not advertise built-in REINFORCE; upgrade the trainer")

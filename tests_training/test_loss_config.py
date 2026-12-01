@@ -250,6 +250,13 @@ def test_sampler_kl_requires_score_centered_reinforce_before_submission(loss_fn,
         client.validate_loss_capabilities(loss_fn, {"sampler_kl_coeff": 0.01})
 
 
+@pytest.mark.parametrize("config", [{"sampler_kl_estimator": "k3"}, {"sampler_kl_mc_draws": True}])
+def test_sampler_kl_estimator_options_require_reinforce_before_submission(config):
+    client = FiretitanTrainingClient.__new__(FiretitanTrainingClient)
+    with pytest.raises(ValueError, match="requires loss_fn='reinforce'"):
+        client.validate_loss_capabilities("ppo", config)
+
+
 @pytest.mark.parametrize("loss_fn", ["importance_sampling", "ppo", "dppo", "gspo", "cross_entropy"])
 @pytest.mark.parametrize("config", [{"score_centering": True}, {"score_centering_estimator": "mc"}])
 def test_score_centering_requires_reinforce_before_submission(loss_fn, config):
