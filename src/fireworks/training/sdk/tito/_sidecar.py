@@ -458,6 +458,12 @@ class TITOSidecar:
             self._on_chat_outcome(response.headers.get("x-fireworks-error-code"))
         return response
 
+    def _normalize_chat_request(
+        self, payload: Mapping[str, Any], *, wire_request_body: str | None
+    ) -> TITOChatRequest:
+        """Admit one decoded, authenticated chat request before sampling."""
+        return TITOChatRequest.from_openai(payload, wire_request_body=wire_request_body)
+
     async def _serve_openai_chat(self, request: Any) -> Any:
         from aiohttp import web
 
@@ -474,7 +480,7 @@ class TITOSidecar:
             decoded_body = (await request.read()).decode("utf-8")
             wire_request_body = decoded_body
             payload = json.loads(decoded_body)
-            normalized = TITOChatRequest.from_openai(
+            normalized = self._normalize_chat_request(
                 payload,
                 wire_request_body=wire_request_body,
             )

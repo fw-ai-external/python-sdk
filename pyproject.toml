@@ -56,7 +56,7 @@ training-sdk = [
   "pydantic>=2.9.2,<2.13",
   "orjson>=3.10.0",
   # Native HTTP transport includes system TLS roots.
-  "pyqwest==0.10.0 ; python_version >= '3.11'",
+  "pyqwest>=0.10.0,<0.13 ; python_version >= '3.11'",
   "requests",
   "urllib3>=1.26,<3",
 ]
