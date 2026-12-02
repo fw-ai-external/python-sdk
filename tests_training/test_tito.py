@@ -1219,6 +1219,28 @@ async def test_missing_native_extension_still_allows_artifact_read(monkeypatch: 
         TITOSidecar.runtime_files()
 
 
+def test_exported_runtime_imports_in_isolation(tmp_path: Path) -> None:
+    for relative, data in TITOSidecar.runtime_files().items():
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from fireworks.training.sdk import TITOSidecar; TITOSidecar.runtime_files()",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_stale_native_extension_fails_before_sampling(monkeypatch: pytest.MonkeyPatch) -> None:
     sampler = FakeSampler()
     monkeypatch.setattr(_native_runtime, "_native", ModuleType("_native"))
@@ -2204,6 +2226,66 @@ async def test_sidecar_shutdown_abandons() -> None:
     tombstone = engine._tombstone  # noqa: SLF001
     assert tombstone is not None
     assert tombstone.status == "abandoned"
+
+
+async def test_sidecar_retires_trajectory_if_finish_is_cancelled_after_commit() -> None:
+    class BlockingCloseObserver:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def record(self, *args: Any, **kwargs: Any) -> int:
+            return 1
+
+        def close_trajectory(self, *args: Any, **kwargs: Any) -> int:
+            self.started.set()
+            self.release.wait(timeout=3)
+            return 1
+
+    observer = BlockingCloseObserver()
+    sidecar = TITOSidecar(
+        FakeSampler(),
+        renderer=FakeRenderer(),
+        max_context_tokens=256,
+        max_output_tokens=32,
+        observer=observer,
+    )
+    sidecar._base_url = "http://localhost"  # noqa: SLF001
+    trajectory_id = sidecar.create_trajectory().trajectory_id
+    finishing = asyncio.create_task(sidecar.finish_trajectory(trajectory_id))
+    try:
+        assert await asyncio.to_thread(observer.started.wait, 2)
+        finishing.cancel()
+        await asyncio.sleep(0)
+    finally:
+        observer.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await finishing
+
+    assert trajectory_id not in sidecar._engines  # noqa: SLF001
+    assert sidecar._terminal_engines[trajectory_id].is_terminal  # noqa: SLF001
+    await sidecar.close()
+
+
+async def test_sidecar_releases_async_reservation_after_core_initialization_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fireworks.training.sdk.tito import _sidecar
+
+    sidecar = TITOSidecar(FakeSampler(), renderer=FakeRenderer(), max_context_tokens=256, max_output_tokens=32)
+    sidecar._base_url = "http://localhost"  # noqa: SLF001
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise ValueError("core initialization failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_sidecar, "_TrajectoryCore", fail)
+        with pytest.raises(ValueError, match="core initialization failed"):
+            await sidecar.create_trajectory_async(trajectory_id="same-id")
+
+    endpoint = await sidecar.create_trajectory_async(trajectory_id="same-id")
+    assert endpoint.trajectory_id == "same-id"
+    await sidecar.close()
 
 
 async def test_sidecar_shutdown_retires_every_trajectory_after_debug_close_failures() -> None:

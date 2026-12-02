@@ -38,7 +38,7 @@ def _parse(payload, echo=False, parquet=False):
     sampler = DeploymentSampler(inference_url="https://api.example.com", model="m", api_key="test", tokenizer=None)
     try:
         return sampler._parse_completions_result(
-            payload, [1, 2, 3], None, True, False, echo, False, sample_extra_requested=parquet
+            payload, [1, 2, 3], None, True, False, echo, sample_extra_requested=parquet
         )[0]
     finally:
         sampler.close()
@@ -78,12 +78,12 @@ def test_parquet_mc_returns_references_instead_of_inline_rows(echo):
     sampler.r3_store_id = "store"
     try:
         (completion,) = sampler._parse_completions_result(
-            payload, [1, 2, 3], None, True, False, echo, False, sample_extra_requested=True
+            payload, [1, 2, 3], None, True, False, echo, sample_extra_requested=True
         )
         assert len(completion.sample_extra_references) == 2
         payload["choices"][0].pop("sample_extra_references")
         with pytest.raises(ValueError, match="sample_extra references"):
-            sampler._parse_completions_result(payload, [1, 2, 3], None, True, False, echo, False, sample_extra_requested=True)
+            sampler._parse_completions_result(payload, [1, 2, 3], None, True, False, echo, sample_extra_requested=True)
     finally:
         sampler.close()
     assert DeploymentSampler._parquet_capture_requested({"sample_extra_tokens": 4})

@@ -1,6 +1,6 @@
 # SDK packaged-encoder adaptation
 
-The manifest below describes the reviewed upstream source. The SDK copy differs only by the existing Ruff import order and, for K3, renaming the unused loop index to `_message_index`. No template/token semantics change and no lint rule is disabled. Regenerate using the tokenizer snapshot generator.
+The manifest below describes the reviewed upstream source. The SDK copy differs only by the existing Ruff import order and, for K3, renaming the unused loop index to `_message_index`. No template/token semantics change and no lint rule is disabled. Regenerate using the Cookbook Kimi SDK encoder generator.
 
 SDK packaged SHA-256: `5ca26282a0f72a6786addd95958a8117605d02ecbec9951ae9b67e54a121ddd5`.
 

@@ -1574,8 +1574,7 @@ class TestSampleWithTokens:
         assert results[0].sampling_logprobs == [-1.5]
         assert "omitted logprobs.content[].sampling_logprob" in caplog.text
         assert "temperature=1, top_p=1, top_k=0" in caplog.text
-        assert "temperature, top_p, or top_k change the sampling distribution" in caplog.text
-        assert "train/inference logprob drift" in caplog.text
+        assert "filters, penalties, or constraints require serving to emit sampling_logprob" in caplog.text
         sampler.close()
 
     def test_legacy_logprobs_do_not_fall_back_when_sampling_distribution_changes(self):

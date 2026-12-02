@@ -212,11 +212,43 @@ def test_completion_parser_keeps_selected_token_logprobs() -> None:
         user_requested_logprobs=True,
         routing_requested=False,
         echo_mode=False,
-        raw_logprobs_match_sampling=True,
     )[0]
     assert completion.inference_logprobs == [-0.1, -0.2]
     assert completion.sampling_logprobs == [-0.1, -0.2]
     sampler.close()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"min_p": 0.2},
+        {"repetition_penalty": 1.2},
+        {"ignore_eos": True},
+        {"logit_bias": {"99": 2}},
+        {"fw_grammar": {"grammar": "fixture"}},
+        {"response_format": {"type": "json_object"}},
+        {"top_k": 0.5},
+    ],
+)
+async def test_legacy_raw_logprobs_are_kept_separate_with_sampling_constraints(monkeypatch, options):
+    async def raw_only_response(*args, **kwargs):
+        return {
+            "choices": [{
+                "token_ids": [99],
+                "text": "x",
+                "finish_reason": "stop",
+                "logprobs": {"content": [{"logprob": -0.7}]},
+            }],
+        }, ServerMetrics()
+
+    sampler = _make_sampler()
+    monkeypatch.setattr(sampler, "async_completions_stream", raw_only_response)
+    try:
+        [completion] = await sampler.sample_with_prompt_tokens([1, 2], logprobs=True, **options)
+        assert completion.inference_logprobs == [-0.7]
+        assert completion.sampling_logprobs == [None]
+    finally:
+        sampler.close()
 
 
 class _CountingController:

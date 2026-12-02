@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.42 (2026-12-02)
+
+Full Changelog: [v1.2.41...v1.2.42](https://github.com/fw-ai-external/python-sdk/compare/v1.2.41...v1.2.42)
+
+### Bug Fixes
+* **training-sdk:** preserve sampler configuration when multiple clients share a deployment sampler.
+* **training-sdk:** keep TITO session and reservation cleanup consistent on cancellation, and include the required runtime modules in standalone bundles.
+* **training-sdk:** require sampling log probabilities when legacy inference log probabilities cannot represent the configured sampling distribution.
+
 ## 1.2.41 (2026-12-02)
 
 Full Changelog: [v1.2.40...v1.2.41](https://github.com/fw-ai-external/python-sdk/compare/v1.2.40...v1.2.41)

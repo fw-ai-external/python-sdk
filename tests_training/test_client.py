@@ -2574,6 +2574,34 @@ class TestFiretitanServiceClientManagedCompat:
             bound.close()
             original.close()
 
+    def test_binding_applies_overrides_without_mutating_the_supplied_sampler(self):
+        service = self._standalone_sampler_service()
+        original = FiretitanSamplingClient.create(
+            inference_url="https://api.example.com",
+            model="test-model",
+            api_key="test-key",
+        )
+        original_sampler = original.deployment_sampler
+        original_controller = original_sampler.concurrency_controller
+        tokenizer = object()
+        controller = object()
+        bound = service.create_sampling_client(
+            None,
+            None,
+            None,
+            original_sampler,
+            tokenizer=tokenizer,
+            concurrency_controller=controller,
+        )
+        try:
+            assert bound.deployment_sampler.tokenizer is tokenizer
+            assert bound.deployment_sampler.concurrency_controller is controller
+            assert original_sampler.tokenizer is None
+            assert original_sampler.concurrency_controller is original_controller
+        finally:
+            bound.close()
+            original.close()
+
     def test_default_handle_omits_backend_mode_for_older_receivers(self):
         client = FiretitanSamplingClient.create(
             inference_url="https://api.example.com",
