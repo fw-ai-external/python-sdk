@@ -3761,3 +3761,135 @@ def test_prompt_prefix_cache_evicts_across_engines() -> None:
     cache.put(c, entry)
     assert cache.get(b) is None
     assert cache.get(a) is cache.get(c) is entry
+
+
+async def test_length_continuation_with_bounded_drift_retains_length_boundary() -> None:
+    policy = TrajectoryDriftPolicy(1024, "new_segment", "tree")
+    assert policy.on_token_drift == "new_segment" and policy.on_length_truncation == "new_segment"
+
+    class DriftingRenderer(FakeRenderer):
+        def render_conversation_tokens(self, request: TITOChatRequest) -> Sequence[int]:
+            self.render_calls += 1
+            tokens = list(super().render_conversation_tokens(request))
+            if len(request.messages) > 1:
+                tokens[len([1, 10, 2])] = 999
+            return tokens
+
+    sampler = FakeSampler(outputs=([197], [198, 3]), finishes=("length", "stop"))
+    engine = _engine(sampler, DriftingRenderer())
+    trajectory_id = engine.create_trajectory(
+        drift_policy=TrajectoryDriftPolicy(on_length_truncation="continue", on_other_mismatch="reject")
+    )
+    first_req = _first_request(max_tokens=1)
+    first = await engine.complete(trajectory_id, first_req)
+    continuation = _request(
+        (*first_req.messages, first.response["choices"][0]["message"], {"role": "user", "content": "continue"})
+    )
+    await engine.complete(trajectory_id, continuation)
+    result = engine.finish(trajectory_id)
+
+    assert [segment.start_reason for segment in result.segments] == ["initial", "length_truncation"]
+    assert result.segments[0].closed_reason == "length_truncation"
+    assert result.segments[0].turns[0].exact_completion_ids == (197,)
+    assert result.segments[1].turns[0].realign_from_token is None
+    assert result.metrics.counters["lineage/boundary_reason_length_truncation"] == 1
+    assert "lineage/length_truncation_continued" not in result.metrics.counters
+
+
+@pytest.mark.parametrize("on_length_truncation", ["new_segment", "continue"])
+async def test_truncated_tool_without_incremental_renderer_uses_full_prompt(on_length_truncation) -> None:
+    class TruncatingRenderer(FakeRenderer):
+        def parse_assistant(self, request, completion_ids, completion_text, finish_reason):
+            parsed = super().parse_assistant(request, completion_ids, completion_text, finish_reason)
+            if finish_reason == "length":
+                return replace(parsed, output_kind="length_truncated_tool_call")
+            return parsed
+
+    sampler = FakeSampler(outputs=([197], [198, 3]), finishes=("length", "stop"))
+    engine = _engine(sampler, TruncatingRenderer())
+    trajectory = engine.create_trajectory(
+        drift_policy=TrajectoryDriftPolicy(on_length_truncation=on_length_truncation)
+    )
+    request = _first_request(max_tokens=1)
+    first = await engine.complete(trajectory, request)
+    followup = _request(
+        (*request.messages, first.response["choices"][0]["message"], {"role": "user", "content": "continue"})
+    )
+    await engine.complete(trajectory, followup)
+    result = engine.finish(trajectory)
+    assert [segment.start_reason for segment in result.segments] == ["initial", "length_truncation"]
+    assert result.segments[0].turns[0].exact_completion_ids == (197,)
+
+
+@pytest.mark.parametrize("rewrite_assistant", [False, True])
+async def test_length_truncated_tool_continues_only_the_exact_history(rewrite_assistant: bool) -> None:
+    class TruncatingRenderer(FakeIncrementalRenderer):
+        def parse_assistant(self, request, completion_ids, completion_text, finish_reason):
+            parsed = super().parse_assistant(request, completion_ids, completion_text, finish_reason)
+            if finish_reason == "length":
+                return replace(parsed, output_kind="length_truncated_tool_call")
+            return parsed
+
+    sampler = FakeSampler(outputs=([197], [198, 3]), finishes=("length", "stop"))
+    renderer = TruncatingRenderer()
+    engine = _engine(sampler, renderer)
+    trajectory = engine.create_trajectory(drift_policy=TrajectoryDriftPolicy(on_length_truncation="continue"))
+    request = _first_request(max_tokens=1)
+    first = await engine.complete(trajectory, request)
+    assistant = first.response["choices"][0]["message"]
+    if rewrite_assistant:
+        assistant = {**assistant, "content": "rewritten by the caller"}
+    followup = _request((*request.messages, assistant, {"role": "user", "content": "continue"}))
+
+    await engine.complete(trajectory, followup)
+    result = engine.finish(trajectory)
+    first_turn = result.segments[0].turns[0]
+    assert first_turn.exact_completion_ids == (197,)
+    if rewrite_assistant:
+        assert [segment.start_reason for segment in result.segments] == ["initial", "history_rewrite"]
+        assert renderer.incremental_calls == 0
+    else:
+        assert len(result.segments) == 1
+        _, next_turn = result.segments[0].turns
+        assert next_turn.exact_prompt_ids[:len(first_turn.exact_checkpoint_ids)] == first_turn.exact_checkpoint_ids
+        assert renderer.incremental_calls == 1
+
+
+@pytest.mark.parametrize("trim_tokens", [0, 1])
+async def test_exact_join_preserves_every_sampled_token(trim_tokens: int) -> None:
+    renderer = FakeIncrementalRenderer(
+        canonical_stop=9, checkpoint_trim_tokens=trim_tokens,
+        replacement_token=9 if trim_tokens else None,
+    )
+    sampler = FakeSampler(outputs=([197, 3], [198, 3]))
+    engine = _engine(sampler, renderer)
+    trajectory = engine.create_trajectory(drift_policy=TrajectoryDriftPolicy(on_token_drift="exact_join"))
+    first = await engine.complete(trajectory, _first_request())
+    request = _request(
+        (*_first_request().messages, first.response["choices"][0]["message"], {"role": "user", "content": "next"})
+    )
+    await engine.complete(trajectory, request)
+    result = engine.finish(trajectory)
+    assert renderer.incremental_calls == 1
+    assert result.segments[0].turns[0].exact_completion_ids == (197, 3)
+    if trim_tokens:
+        assert result.metrics.counters["lineage/drift_join_rejected"] == 1
+    else:
+        assert len(result.segments) == 1
+        first_turn, next_turn = result.segments[0].turns
+        assert next_turn.exact_prompt_ids[:len(first_turn.exact_checkpoint_ids)] == first_turn.exact_checkpoint_ids
+        assert next_turn.incremental_checkpoint_trim_tokens == 0
+
+
+async def test_policy_call_limit_still_allows_replay() -> None:
+    sampler = FakeSampler(outputs=([197, 3],))
+    engine = _engine(sampler, max_policy_calls=1)
+    trajectory = engine.create_trajectory()
+    first = await engine.complete(trajectory, _first_request(), idempotency_key="first")
+    replay = await engine.complete(trajectory, _first_request(), idempotency_key="first")
+    assert first.turn_id == replay.turn_id
+    with pytest.raises(TITOError) as error:
+        await engine.complete(trajectory, _second_request())
+    assert error.value.code == "tito_policy_call_limit"
+    result = engine.finish(trajectory)
+    assert len(sampler.calls) == len(result.segments[0].turns) == 1

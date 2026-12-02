@@ -95,6 +95,7 @@ class TITOSidecar:
         keepalive_seconds: float = 5.0,
         bind_address: str = "127.0.0.1",
         on_chat_outcome: Callable[[str | None], None] | None = None,
+        max_policy_calls: int | None = None,
     ) -> None:
         try:
             address = ipaddress.ip_address(bind_address)
@@ -115,6 +116,7 @@ class TITOSidecar:
         self._default_drift_policy = default_drift_policy
         self._prompt_mode = prompt_mode
         self._on_chat_outcome = on_chat_outcome
+        self._max_policy_calls = max_policy_calls
         self._engines: dict[str, TITOTrajectoryEngine] = {}
         self._terminal_engines: OrderedDict[str, TITOTrajectoryEngine] = OrderedDict()
         self._trajectory_credentials: dict[str, str] = {}
@@ -173,6 +175,7 @@ class TITOSidecar:
         prompt_mode: TITOPromptMode = "full_history",
         bind_address: str = "127.0.0.1",
         on_chat_outcome: Callable[[str | None], None] | None = None,
+        max_policy_calls: int | None = None,
     ) -> "TITOSidecar":
         source = dict(sampler.additional_headers or {})
         normalized = {name.lower(): value for name, value in source.items()}
@@ -198,6 +201,7 @@ class TITOSidecar:
             default_drift_policy=default_drift_policy,
             prompt_mode=prompt_mode,
             bind_address=bind_address,
+            max_policy_calls=max_policy_calls,
             **({"on_chat_outcome": on_chat_outcome} if on_chat_outcome is not None else {}),
         )
 
@@ -230,6 +234,7 @@ class TITOSidecar:
             failure_recorder=self._failure_recorder,
             default_drift_policy=self._default_drift_policy,
             prompt_mode=self._prompt_mode,
+            max_policy_calls=self._max_policy_calls,
         )
         trajectory_id = core.create_trajectory(
             trajectory_id=trajectory_id,
@@ -273,6 +278,7 @@ class TITOSidecar:
             failure_recorder=self._failure_recorder,
             default_drift_policy=self._default_drift_policy,
             prompt_mode=self._prompt_mode,
+            max_policy_calls=self._max_policy_calls,
         )
         try:
             trajectory_id = await core.create_trajectory_async(
