@@ -732,7 +732,7 @@ class _TrajectoryCore:
         request: TITOChatRequest,
         contract: str,
         fingerprint: str,
-        prompt: Sequence[int],
+        prompt_ids: tuple[int, ...],
         *,
         prompt_disposition: Literal["append", "realign", "new_segment"],
         prefix_match_tokens: int | None,
@@ -747,7 +747,6 @@ class _TrajectoryCore:
         segment: _Segment | None,
         start_reason: str | None,
     ) -> _TurnPlan:
-        prompt_ids = tuple(int(token) for token in prompt)
         requested, effective, remaining = self._budget(state, request, len(prompt_ids))
         return _TurnPlan(
             request=request,
@@ -958,7 +957,7 @@ class _TrajectoryCore:
                 request,
                 contract,
                 fingerprint,
-                prompt,
+                tuple(int(token) for token in prompt),
                 prompt_disposition="append",
                 prefix_match_tokens=prefix_match_tokens,
                 realign_from_token=None,
@@ -975,6 +974,10 @@ class _TrajectoryCore:
             raise RuntimeError("full-history prompt was not prepared")
         state.metrics.increment("lineage/prefix_check")
         prefix_match_tokens = self._native.common_prefix_tokens(exact_checkpoint, full_prompt)
+        # Only reuse prompt IDs, which were normalized to plain ints.
+        shared = min(prefix_match_tokens, len(last.exact_prompt_ids))
+        if shared:
+            full_prompt = last.exact_prompt_ids[:shared] + full_prompt[shared:]
         response_start = len(last.exact_prompt_ids)
         disposition, masked_tokens = self._native.full_history_alignment(
             prefix_match_tokens, len(exact_checkpoint), response_start, len(full_prompt), state.drift_policy.max_masked_tokens

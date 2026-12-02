@@ -22,6 +22,22 @@ from typing import Any, Mapping, Sequence
 from pathlib import Path
 from dataclasses import field, dataclass
 
+_SECRET_VALUE_SCREEN_MIN_CHARS = 64
+_BEARER_SCHEME = "bearer"
+_API_KEY_PREFIX = "api"
+_SECRET_VALUE_NAMES = ("token", "secret")
+# Each regex branch starts with one of these literal prefixes. A non-ASCII
+# prefix cannot be screened by ASCII lowercase alone, so match all text.
+_SECRET_VALUE_PREFIXES = tuple(
+    prefix.lower() if prefix.isascii() else "" for prefix in (_BEARER_SCHEME, _API_KEY_PREFIX, *_SECRET_VALUE_NAMES)
+)
+_SECRET_VALUE_PATTERN = re.compile(
+    rf"({re.escape(_BEARER_SCHEME)}\s+)[A-Za-z0-9._~+/=-]+|"
+    rf"((?:{re.escape(_API_KEY_PREFIX)}[-_]?key|{'|'.join(map(re.escape, _SECRET_VALUE_NAMES))})"
+    r"\s*[:=]\s*)[^\s,;]+",
+    re.IGNORECASE,
+)
+
 
 def _safe_component(value: str, *, field_name: str) -> str:
     if not value or not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
@@ -83,11 +99,7 @@ class TITOLocalDebugSink:
         r"problem_statement|completion_text|body|wire_request_body)$",
         re.IGNORECASE,
     )
-    _SECRET_VALUE = re.compile(
-        r"(bearer\s+)[A-Za-z0-9._~+/=-]+|"
-        r"((?:api[-_]?key|token|secret)\s*[:=]\s*)[^\s,;]+",
-        re.IGNORECASE,
-    )
+    _SECRET_VALUE = _SECRET_VALUE_PATTERN
 
     def __init__(self, config: TITOLocalDebugConfig) -> None:
         self.config = config
@@ -185,7 +197,19 @@ class TITOLocalDebugSink:
         if isinstance(value, str):
             if redact_text and key is not None and cls._TEXT_KEY.match(key):
                 return cls._text_digest(value)
-            return cls._SECRET_VALUE.sub(lambda match: f"{match.group(1) or match.group(2) or ''}<redacted>", value)
+            pattern = cls._SECRET_VALUE
+            if (
+                type(value) is str
+                and len(value) >= _SECRET_VALUE_SCREEN_MIN_CHARS
+                and pattern is _SECRET_VALUE_PATTERN
+                and value.isascii()
+            ):
+                # Lowercasing ASCII text preserves every case-insensitive prefix match.
+                lowered = value.lower()
+                if not any(prefix in lowered for prefix in _SECRET_VALUE_PREFIXES):
+                    return value
+                del lowered
+            return pattern.sub(lambda match: f"{match.group(1) or match.group(2) or ''}<redacted>", value)
         return value
 
     def _redact(self, value: Any, *, key: str | None = None) -> Any:

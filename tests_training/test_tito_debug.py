@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import json
 import hashlib
 
@@ -93,6 +94,66 @@ def test_redaction_happens_before_persistence(tmp_path) -> None:
     assert "also-secret" not in serialized
     assert "ordinary private text" not in serialized
     assert "<redacted>" in serialized
+
+
+def test_default_secret_value_pattern_and_flags_are_preserved() -> None:
+    pattern = re.compile(
+        r"(bearer\s+)[A-Za-z0-9._~+/=-]+|"
+        r"((?:api[-_]?key|token|secret)\s*[:=]\s*)[^\s,;]+",
+        re.IGNORECASE,
+    )
+    actual = TITOLocalDebugSink._SECRET_VALUE
+    assert actual.pattern == pattern.pattern, "Recheck the ASCII prefix screen before changing the regex"
+    assert actual.flags == pattern.flags
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "BEARER\t",
+        "bearer\x1c",
+        "API_KEY = ",
+        "api-key:",
+        "apikey:",
+        "TOKEN = ",
+        "secret:",
+        "ſecret:",
+        "APİKEY:",
+    ],
+)
+def test_sanitize_redacts_secret_values_after_long_text(label: str) -> None:
+    prefix = "local tool output " * 32
+    text = prefix + label + "fixture"
+    assert TITOLocalDebugSink.sanitize(text) == prefix + label + "<redacted>"
+
+
+@pytest.mark.parametrize("length", [63, 64, 65])
+def test_sanitize_redacts_on_both_sides_of_cutoff(length: int) -> None:
+    secret = " token=fixture"
+    prefix = "x" * (length - len(secret))
+    assert TITOLocalDebugSink.sanitize(prefix + secret) == prefix + " token=<redacted>"
+
+
+def test_sanitize_keeps_ascii_near_misses_and_redacts_multiple_values() -> None:
+    text = "local output " * 16 + 'max_tokens=12; token without a delimiter; "api"; bearer'
+    assert TITOLocalDebugSink.sanitize(text) == text
+    prefix = "local output " * 16
+    assert TITOLocalDebugSink.sanitize(prefix + " Bearer fixture, token=another") == (
+        prefix + " Bearer <redacted>, token=<redacted>"
+    )
+
+
+def test_sanitize_preserves_custom_regex_and_string_subclass_behavior() -> None:
+    class CustomSink(TITOLocalDebugSink):
+        _SECRET_VALUE = re.compile(r"(custom-label:)([^\s]+)")
+
+    class CustomString(str):
+        def lower(self) -> str:
+            raise AssertionError("String subclasses use the regex")
+
+    prefix = "local tool output " * 32
+    assert CustomSink.sanitize(prefix + "custom-label:fixture") == prefix + "custom-label:<redacted>"
+    assert TITOLocalDebugSink.sanitize(CustomString(prefix + "token=fixture")) == prefix + "token=<redacted>"
 
 
 def test_sanitize_copies_numeric_rows_and_redacts_mixed_rows() -> None:

@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import threading
 import subprocess
+from enum import IntEnum
 from types import ModuleType, MappingProxyType
 from typing import Any, Literal, Mapping, Sequence
 from pathlib import Path
@@ -16,6 +17,7 @@ from collections import deque
 from dataclasses import replace
 
 import httpx
+import numpy
 import pytest
 
 from fireworks.training.sdk.tito import (
@@ -518,6 +520,83 @@ async def test_exact_append_preserves_sampled_checkpoint() -> None:
     assert attempt_metrics is not None and attempt_metrics.backend_host == "pod-2"
 
 
+async def test_full_history_keeps_the_planned_tuple_and_shares_matching_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _engine(FakeSampler(outputs=([197, 3], [198, 3], [199, 3])))
+    turn_plan = engine._turn_plan
+    planned_prompts: list[tuple[int, ...]] = []
+
+    def capture_plan(
+        state: Any,
+        request: TITOChatRequest,
+        contract: str,
+        fingerprint: str,
+        prompt_ids: tuple[int, ...],
+        **kwargs: Any,
+    ) -> Any:
+        planned_prompts.append(prompt_ids)
+        return turn_plan(state, request, contract, fingerprint, prompt_ids, **kwargs)
+
+    monkeypatch.setattr(engine, "_turn_plan", capture_plan)
+    trajectory_id = engine.create_trajectory()
+    root = {"role": "user", "content": "界"}
+    requests = (
+        _request((root,)),
+        _request((root, *_second_request().messages[1:])),
+        _request(({"role": "user", "content": "rewritten root"},)),
+    )
+    for request in requests:
+        await engine.complete(trajectory_id, request)
+
+    original, rewritten = engine.finish(trajectory_id).segments
+    first, second = original.turns
+    (third,) = rewritten.turns
+    assert second.prompt_disposition == "append"
+    position = first.exact_prompt_ids.index(100 + ord("界"))
+    assert second.exact_prompt_ids[position] is first.exact_prompt_ids[position]
+    for turn, prompt, request in zip((first, second, third), planned_prompts, requests, strict=True):
+        assert turn.exact_prompt_ids is prompt
+        assert prompt == tuple(FakeRenderer().render_conversation_tokens(request))
+        assert all(type(token) is int for token in prompt)
+
+
+class _CustomStopToken(int):
+    def __int__(self) -> int:
+        return 99001
+
+
+class _EnumStopToken(IntEnum):
+    STOP = 3
+
+
+@pytest.mark.parametrize(
+    ("sampled_stop", "rendered_stop"),
+    [
+        pytest.param(_CustomStopToken(3), 3, id="custom-int"),
+        pytest.param(_EnumStopToken.STOP, 3, id="enum"),
+        pytest.param(True, 1, id="bool"),
+        pytest.param(numpy.int64(3), 3, id="numpy-int64"),
+    ],
+)
+async def test_exact_append_keeps_rendered_values_for_sampler_scalars(sampled_stop, rendered_stop: int) -> None:
+    sampler = FakeSampler(outputs=([197, sampled_stop], [198, rendered_stop]))
+    renderer = FakeRenderer(canonical_stop=rendered_stop)
+    engine = _engine(sampler, renderer)
+    trajectory_id = engine.create_trajectory()
+    request = _second_request()
+
+    await engine.complete(trajectory_id, _first_request())
+    await engine.complete(trajectory_id, request)
+
+    artifact = engine.finish(trajectory_id)
+    _, second_turn = artifact.segments[0].turns
+    assert second_turn.prompt_disposition == "append"
+    expected_prompt = tuple(renderer.render_conversation_tokens(request))
+    assert sampler.calls[1]["prompt"] == second_turn.exact_prompt_ids == expected_prompt
+    assert all(type(token) is int for token in second_turn.exact_prompt_ids)
+
+
 @pytest.mark.parametrize(
     "sampling_defaults",
     [
@@ -595,6 +674,25 @@ async def test_default_full_history_mode_never_calls_incremental_renderer() -> N
     ]
     assert sampler.calls[0]["prompt"] == tuple(FakeRenderer().render_conversation_tokens(_first_request()))
     assert sampler.calls[1]["prompt"] == tuple(FakeRenderer().render_conversation_tokens(_second_request()))
+
+
+async def test_full_history_retains_the_normalized_prompt_tuple(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = _engine(FakeSampler(outputs=([197, 3],)))
+    render_full = engine._render_full
+    rendered_prompts: list[tuple[int, ...]] = []
+
+    async def capture_prompt(state: Any, request: TITOChatRequest) -> tuple[int, ...]:
+        prompt = await render_full(state, request)
+        rendered_prompts.append(prompt)
+        return prompt
+
+    monkeypatch.setattr(engine, "_render_full", capture_prompt)
+    trajectory_id = engine.create_trajectory()
+    await engine.complete(trajectory_id, _first_request())
+
+    turn = engine.finish(trajectory_id).segments[0].turns[0]
+    (prompt,) = rendered_prompts
+    assert turn.exact_prompt_ids is prompt
 
 
 async def test_incremental_mode_reuses_checkpoint_without_full_history_oracle() -> None:
@@ -942,7 +1040,8 @@ async def test_latest_response_drift_realigns_and_masks_the_complete_replacement
     assert second_turn.prompt_disposition == "realign"
     assert second_turn.realign_from_token == len(first_turn.exact_prompt_ids)
     assert second_turn.realigned_masked_tokens == expected_masked_tokens
-    assert sampler.calls[1]["prompt"] == second_turn.exact_prompt_ids
+    expected_prompt = tuple(renderer.render_conversation_tokens(_second_request()))
+    assert sampler.calls[1]["prompt"] == second_turn.exact_prompt_ids == expected_prompt
     assert second_turn.upstream_response_id == "cmpl-upstream-2"
     assert result.calls[1].upstream_response_id == "cmpl-upstream-2"
     assert result.metrics.counters["lineage/realign"] == 1
@@ -951,7 +1050,8 @@ async def test_latest_response_drift_realigns_and_masks_the_complete_replacement
 
 async def test_disabled_realign_keeps_prior_branch_and_starts_a_training_example() -> None:
     sampler = FakeSampler(outputs=([197, 3], [198, 3]))
-    engine = _engine(sampler, FakeRenderer(canonical_stop=4))
+    renderer = FakeRenderer(canonical_stop=4)
+    engine = _engine(sampler, renderer)
     trajectory_id = engine.create_trajectory(drift_policy=TrajectoryDriftPolicy(max_masked_tokens=0))
     await engine.complete(trajectory_id, _first_request())
     await engine.complete(trajectory_id, _second_request())
@@ -962,7 +1062,10 @@ async def test_disabled_realign_keeps_prior_branch_and_starts_a_training_example
     assert result.segments[1].start_reason == "token_drift"
     assert len(result.segments[0].turns) == len(result.segments[1].turns) == 1
     assert result.segments[0].turns[0].prompt_disposition == "new_segment"
-    assert result.segments[1].turns[0].prompt_disposition == "new_segment"
+    new_turn = result.segments[1].turns[0]
+    assert new_turn.prompt_disposition == "new_segment"
+    expected_prompt = tuple(renderer.render_conversation_tokens(_second_request()))
+    assert sampler.calls[1]["prompt"] == new_turn.exact_prompt_ids == expected_prompt
     assert result.metrics.counters["lineage/prefix_mismatch"] == 1
     assert result.metrics.counters["lineage/boundary_reason_unbounded_or_ambiguous_drift"] == 1
 
@@ -3398,6 +3501,8 @@ async def test_lineage_and_prompt_modes_for_interleaved_policy_calls(
     ]
     assert renderer.render_calls == (6 if mode == "full_history" else 1)
     assert renderer.incremental_calls == (0 if mode == "full_history" else 5)
+    if mode == "full_history":
+        assert sampler.calls[2]["prompt"] == tuple(FakeRenderer().render_conversation_tokens(right_request))
     for segment in result.segments:
         for turn in segment.turns:
             if mode == "full_history":
