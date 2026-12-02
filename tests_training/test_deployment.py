@@ -3170,16 +3170,12 @@ class TestAttemptRecords:
         raw = f"data: {_json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
 
         async def _post(payload, headers, timeout):
-            resp = MagicMock()
-            resp.status_code = 200
-            resp.raise_for_status = MagicMock()
-            resp.headers = {"x-request-id": "req-parse"}
-
-            async def aiter_bytes():
-                yield raw
-
-            resp.aiter_bytes = aiter_bytes
-            return resp
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", "https://example.invalid"),
+                content=raw,
+                headers={"x-request-id": "req-parse"},
+            )
 
         sampler._post_completion = _post
         with pytest.raises(RuntimeError, match="echoed suffix"):

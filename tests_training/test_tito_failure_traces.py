@@ -23,6 +23,7 @@ from fireworks.training.sdk import (
 )
 from tests_training.test_tito import FakeSampler, FakeRenderer
 from fireworks.training.sdk.tito import _failure_trace
+from fireworks.training.sdk.sampling import _CompletionBody, _sampling_response_evidence
 from fireworks.training.sdk.tito._engine import _TrajectoryCore
 from fireworks.training.sdk.tito._failure_trace import _FailureTraceRecorder
 
@@ -694,11 +695,12 @@ def test_collected_trace_survives_oversized_or_invalid_artifact(tmp_path, monkey
     assert sum(p.stat().st_size for p in (tmp_path / "retained").rglob("*.jsonl")) <= 4000
 
 
-def test_http_decoding_failure_is_not_relabelled_as_sdk_parsing():
-    from fireworks.training.sdk.sampling import _sampling_response_evidence
-
+def test_http_decoding_failure_is_not_relabelled_as_sdk_parsing() -> None:
     error = httpx.DecodingError("corrupt compressed HTTP body")
-    with pytest.raises(httpx.DecodingError) as failure, _sampling_response_evidence(httpx.Response(200), [1]):
+    response = httpx.Response(200)
+    with pytest.raises(httpx.DecodingError) as failure, _sampling_response_evidence(
+        response, [1], _CompletionBody(response)
+    ):
         raise error
     assert failure.value is error
     assert not hasattr(error, "_fireworks_http_status")

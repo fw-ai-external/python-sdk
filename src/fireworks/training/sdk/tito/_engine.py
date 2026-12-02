@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import json
 import time
@@ -10,6 +11,7 @@ import asyncio
 import hashlib
 import logging
 import secrets
+import threading
 import traceback
 from types import MappingProxyType
 from typing import Any, Literal, Mapping, Callable, Protocol, Sequence
@@ -56,6 +58,7 @@ from fireworks.training.sdk.tito._types import (
     _has_exact_tool_sample,
     _is_retained_tool_reason,
 )
+from fireworks.training.sdk.tito._prefix_cache import _PROMPT_PREFIX_CACHE, _encode_prompt, _resolve_prefix_boundaries
 from fireworks.training.sdk.tito._failure_trace import _FailureTraceRecorder
 from fireworks.training.sdk.tito._native_runtime import require_native
 from fireworks.training.sdk.sampling_observability import (
@@ -66,11 +69,21 @@ from fireworks.training.sdk.sampling_observability import (
 
 logger = logging.getLogger(__name__)
 
-# Rendering and durable debug writes are deliberately bounded and separated.
-# One render worker preserves the renderer/tokenizer's existing serialized
-# execution contract while allowing HTTP keepalives and other trajectories to
-# keep making progress on the asyncio loop.
-_TITO_RENDER_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tito-render")
+def _tito_render_workers() -> int:
+    raw = os.environ.get("FIREWORKS_TITO_RENDER_WORKERS", "1")
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 1
+
+
+# Custom renderers and tokenizers are serial by default. Only set the
+# override with renderers and tokenizers that support concurrent calls.
+_TITO_RENDER_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_tito_render_workers(),
+    thread_name_prefix="tito-render",
+)
+# Keep durable writes and observer callbacks in submission order.
 _TITO_OBSERVER_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tito-observer")
 
 
@@ -133,6 +146,9 @@ class _TrajectoryState:
     termination_intent: _TerminationIntent | None = None
     last_policy_commit_at: float | None = None
     sampler_calls: int = 0
+    prompt_prefix_key: object = field(default_factory=object)
+    prompt_prefix_lock: threading.Lock = field(default_factory=threading.Lock)
+    policy_sampler_calls: int = 0
     metrics: _MetricAccumulator = field(default_factory=_MetricAccumulator)
 
 
@@ -245,6 +261,7 @@ class _TrajectoryCore:
         failure_recorder: _FailureTraceRecorder | None = None,
         default_drift_policy: TrajectoryDriftPolicy | None = None,
         prompt_mode: TITOPromptMode = "full_history",
+        max_policy_calls: int | None = None,
     ) -> None:
         if max_context_tokens < 2 or max_output_tokens < 1:
             raise ValueError("invalid context/output token limits")
@@ -257,9 +274,13 @@ class _TrajectoryCore:
         self._native = require_native()
         self.sampler = sampler
         self.renderer = renderer
+        self._prefix_boundaries = _resolve_prefix_boundaries(renderer)
         self.prompt_mode = prompt_mode
         self.max_context_tokens = max_context_tokens
         self.max_output_tokens = max_output_tokens
+        if max_policy_calls is not None and max_policy_calls < 1:
+            raise ValueError("max_policy_calls must be positive")
+        self.max_policy_calls = max_policy_calls
         self.call_classifier = call_classifier
         defaults = dict(sampling_defaults or {})
         self.incremental_prompt_routing = bool(defaults.pop("incremental_prompt_routing", False))
@@ -334,6 +355,8 @@ class _TrajectoryCore:
                 "max_masked_tokens": state.drift_policy.max_masked_tokens,
                 "lineage_mode": "tree",
                 "on_other_mismatch": state.drift_policy.on_other_mismatch,
+                "on_token_drift": state.drift_policy.on_token_drift,
+                "on_length_truncation": state.drift_policy.on_length_truncation,
             },
         }
 
@@ -472,6 +495,26 @@ class _TrajectoryCore:
             raise cancelled
         return result
 
+    def _render_with_prefix_cache(
+        self,
+        state: _TrajectoryState,
+        request: TITOChatRequest,
+    ) -> Sequence[int]:
+        if not self._prefix_boundaries:
+            return self.renderer.render_conversation_tokens(request)
+        text = self.renderer.render_conversation_text(request)  # type: ignore[attr-defined]
+        ids, retained = _encode_prompt(
+            self.renderer.tokenizer,  # type: ignore[attr-defined]
+            text,
+            self._prefix_boundaries,
+            _PROMPT_PREFIX_CACHE.get(state.prompt_prefix_key),
+            self.max_context_tokens,
+        )
+        with state.prompt_prefix_lock:
+            if not state.terminalizing:
+                _PROMPT_PREFIX_CACHE.put(state.prompt_prefix_key, retained)
+        return ids
+
     async def _render_full(
         self,
         state: _TrajectoryState,
@@ -485,7 +528,7 @@ class _TrajectoryCore:
             queue_seconds.append(time.monotonic() - submitted_at)
             started_at = time.monotonic()
             try:
-                return self.renderer.render_conversation_tokens(request)
+                return self._render_with_prefix_cache(state, request)
             finally:
                 render_seconds.append(time.monotonic() - started_at)
 
@@ -732,7 +775,7 @@ class _TrajectoryCore:
         request: TITOChatRequest,
         contract: str,
         fingerprint: str,
-        prompt: Sequence[int],
+        prompt_ids: tuple[int, ...],
         *,
         prompt_disposition: Literal["append", "realign", "new_segment"],
         prefix_match_tokens: int | None,
@@ -747,7 +790,6 @@ class _TrajectoryCore:
         segment: _Segment | None,
         start_reason: str | None,
     ) -> _TurnPlan:
-        prompt_ids = tuple(int(token) for token in prompt)
         requested, effective, remaining = self._budget(state, request, len(prompt_ids))
         return _TurnPlan(
             request=request,
@@ -803,6 +845,40 @@ class _TrajectoryCore:
         full_prompt = await self._render_full(state, request) if self.prompt_mode == "full_history" else None
         checkpoint = self._resolve_policy_checkpoint(state, request, contract)
         if isinstance(checkpoint, _PolicyBoundary):
+            last = checkpoint.parent
+            if (
+                checkpoint.reason == "length_truncation"
+                and last is not None
+                and last.assistant.output_kind == "length_truncated_tool_call"
+                and isinstance(self.renderer, TITOIncrementalRenderer)
+                and (active := self._length_continuation_segment(state, last, contract)) is not None
+            ):
+                stored = last.request.messages + (last.assistant.message,)
+                exact = last.exact_checkpoint_ids
+                prepared = await self._render_incremental(state, request, stored, request.messages[len(stored) :], exact)
+                if (
+                    prepared is not None
+                    and not prepared.checkpoint_trim_tokens
+                    and len(prepared.prompt_ids) > len(exact)
+                    and prepared.prompt_ids[: len(exact)] == exact
+                ):
+                    return self._turn_plan(
+                        state,
+                        request,
+                        contract,
+                        fingerprint,
+                        tuple(int(token) for token in prepared.prompt_ids),
+                        prompt_disposition="append",
+                        prefix_match_tokens=len(exact),
+                        realign_from_token=None,
+                        realigned_masked_tokens=0,
+                        prompt_mode="incremental",
+                        incremental_contract_id=prepared.contract_id,
+                        incremental_junction_kind=prepared.junction_kind,
+                        parent=last,
+                        segment=active,
+                        start_reason=None,
+                    )
             if full_prompt is None:
                 full_prompt = await self._render_full(state, request)
             return self._turn_plan(
@@ -848,6 +924,10 @@ class _TrajectoryCore:
         if reason == "initial":
             return _PolicyBoundary(reason)
 
+        if reason == "length_truncation" and last is not None and last.assistant.output_kind != "length_truncated_tool_call":
+            active = self._length_continuation_segment(state, last, contract)
+            if active is not None:
+                return _PolicyCheckpoint(active, last, last.request.messages + (last.assistant.message,))
         state.metrics.increment(f"lineage/boundary_reason_{reason}")
         if reason == "length_truncation":
             return _PolicyBoundary(reason, parent=last)
@@ -860,6 +940,22 @@ class _TrajectoryCore:
             state.metrics.increment("lineage/reject")
             raise TITOError("tito_lineage_divergence", 409, f"no unique tree checkpoint: {reason}")
         return _PolicyBoundary(reason, parent=last, render_fallback=reason)
+
+    @staticmethod
+    def _length_continuation_segment(state: _TrajectoryState, last: TITOTurn, contract: str) -> _Segment | None:
+        """The segment a length-truncated tip continues in, when the policy keeps it.
+
+        The truncated completion stays in the loss either way; continuing only
+        avoids a new segment that repeats the whole history as masked context.
+        """
+        if state.drift_policy.on_length_truncation != "continue":
+            return None
+        segment = state.latest_segment
+        if segment is None or not segment.turns or segment.turns[-1] is not last:
+            return None
+        if segment.render_contract_id != contract:
+            return None
+        return segment
 
     def _place_policy_turn(self, state: _TrajectoryState, checkpoint: _PolicyCheckpoint, plan: _TurnPlan) -> _TurnPlan:
         """Place a prepared turn without changing how its prompt was rendered."""
@@ -894,6 +990,10 @@ class _TrajectoryCore:
         checkpoint: _PolicyCheckpoint,
     ) -> _TurnPlan:
         active, last = checkpoint.segment, checkpoint.parent
+        is_length_continuation = (
+            active.closed_reason == "length_truncation"
+            and self._length_continuation_segment(state, last, contract) is active
+        )
         exact_checkpoint = last.exact_checkpoint_ids
         if self.prompt_mode == "incremental":
             stored_history = checkpoint.messages
@@ -905,7 +1005,24 @@ class _TrajectoryCore:
                 appended_messages,
                 exact_checkpoint,
             )
-            if prepared is None:
+            if prepared is None or (is_length_continuation and prepared.checkpoint_trim_tokens > 0):
+                if is_length_continuation:
+                    state.metrics.increment("lineage/boundary_reason_length_truncation")
+                    full_prompt = await self._render_full(state, request)
+                    return self._turn_plan(
+                        state,
+                        request,
+                        contract,
+                        fingerprint,
+                        full_prompt,
+                        prompt_disposition="new_segment",
+                        prefix_match_tokens=None,
+                        realign_from_token=None,
+                        realigned_masked_tokens=0,
+                        incremental_fallback_reason="length_truncation",
+                        segment=None,
+                        start_reason="length_truncation",
+                    )
                 state.metrics.increment("lineage/boundary_reason_incremental_unsupported")
                 if state.drift_policy.on_other_mismatch == "reject":
                     state.metrics.increment("lineage/reject")
@@ -953,12 +1070,14 @@ class _TrajectoryCore:
                     "incremental renderer exceeded its declared checkpoint junction",
                 )
             state.metrics.increment("lineage/prefix_check")
+            if is_length_continuation:
+                state.metrics.increment("lineage/length_truncation_continued")
             return self._turn_plan(
                 state,
                 request,
                 contract,
                 fingerprint,
-                prompt,
+                tuple(int(token) for token in prompt),
                 prompt_disposition="append",
                 prefix_match_tokens=prefix_match_tokens,
                 realign_from_token=None,
@@ -975,11 +1094,17 @@ class _TrajectoryCore:
             raise RuntimeError("full-history prompt was not prepared")
         state.metrics.increment("lineage/prefix_check")
         prefix_match_tokens = self._native.common_prefix_tokens(exact_checkpoint, full_prompt)
+        # Only reuse prompt IDs, which were normalized to plain ints.
+        shared = min(prefix_match_tokens, len(last.exact_prompt_ids))
+        if shared:
+            full_prompt = last.exact_prompt_ids[:shared] + full_prompt[shared:]
         response_start = len(last.exact_prompt_ids)
         disposition, masked_tokens = self._native.full_history_alignment(
             prefix_match_tokens, len(exact_checkpoint), response_start, len(full_prompt), state.drift_policy.max_masked_tokens
         )
         if disposition == "append":
+            if is_length_continuation:
+                state.metrics.increment("lineage/length_truncation_continued")
             return self._turn_plan(
                 state,
                 request,
@@ -995,6 +1120,26 @@ class _TrajectoryCore:
             )
 
         state.metrics.increment("lineage/prefix_mismatch")
+        joined = await self._join_exact_checkpoint(state, request, contract, fingerprint, checkpoint)
+        if joined is not None:
+            if is_length_continuation:
+                state.metrics.increment("lineage/length_truncation_continued")
+            return joined
+        if is_length_continuation:
+            state.metrics.increment("lineage/boundary_reason_length_truncation")
+            return self._turn_plan(
+                state,
+                request,
+                contract,
+                fingerprint,
+                full_prompt,
+                prompt_disposition="new_segment",
+                prefix_match_tokens=None,
+                realign_from_token=None,
+                realigned_masked_tokens=0,
+                segment=None,
+                start_reason="length_truncation",
+            )
         if disposition == "realign":
             return self._turn_plan(
                 state,
@@ -1030,6 +1175,66 @@ class _TrajectoryCore:
             realigned_masked_tokens=0,
             segment=None,
             start_reason="token_drift",
+        )
+
+    async def _join_exact_checkpoint(
+        self,
+        state: _TrajectoryState,
+        request: TITOChatRequest,
+        contract: str,
+        fingerprint: str,
+        checkpoint: _PolicyCheckpoint,
+    ) -> _TurnPlan | None:
+        """Continue the sampled tokens when the full render drifts from them.
+
+        The full render canonicalizes sampled text (whitespace around tool
+        calls and reasoning boundaries), so it no longer extends the exact
+        checkpoint. The renderer's incremental junction appends only the new
+        messages to the exact sampled tokens, which keeps one training
+        sequence and the loss on every sampled completion.
+        """
+        if state.drift_policy.on_token_drift != "exact_join" or not isinstance(
+            self.renderer, TITOIncrementalRenderer
+        ):
+            return None
+        active, last = checkpoint.segment, checkpoint.parent
+        exact_checkpoint = last.exact_checkpoint_ids
+        stored_history = checkpoint.messages
+        prepared = await self._render_incremental(
+            state,
+            request,
+            stored_history,
+            request.messages[len(stored_history) :],
+            exact_checkpoint,
+        )
+        if prepared is None:
+            state.metrics.increment("lineage/drift_join_unsupported")
+            return None
+        prompt = tuple(int(token) for token in prepared.prompt_ids)
+        prefix_match_tokens = self._native.common_prefix_tokens(exact_checkpoint, prompt)
+        if (
+            prepared.checkpoint_trim_tokens
+            or len(prompt) <= len(exact_checkpoint)
+            or prefix_match_tokens != len(exact_checkpoint)
+        ):
+            state.metrics.increment("lineage/drift_join_rejected")
+            return None
+        state.metrics.increment("lineage/drift_exact_join")
+        return self._turn_plan(
+            state,
+            request,
+            contract,
+            fingerprint,
+            prompt,
+            prompt_disposition="append",
+            prefix_match_tokens=prefix_match_tokens,
+            realign_from_token=None,
+            realigned_masked_tokens=0,
+            prompt_mode="incremental",
+            incremental_contract_id=prepared.contract_id,
+            incremental_junction_kind=prepared.junction_kind,
+            segment=active,
+            start_reason=None,
         )
 
     @staticmethod
@@ -1928,6 +2133,8 @@ class _TrajectoryCore:
                     )
 
             phase = "prepare"
+            if self.max_policy_calls is not None and state.policy_sampler_calls >= self.max_policy_calls:
+                raise TITOError("tito_policy_call_limit", 400, "trajectory policy call limit reached")
             plan = await self._prepare_policy(state, request, contract, fingerprint)
             prompt_hash = plan.prepared_prompt_hash
             parent_id = plan.parent.turn_id if plan.parent is not None else None
@@ -2007,6 +2214,7 @@ class _TrajectoryCore:
             if state.sampler_calls:
                 state.metrics.increment("cache/affinity_reused")
             state.sampler_calls += 1
+            state.policy_sampler_calls += 1
             logical_request_id = uuid.uuid4().hex
             stop_sequences = self._renderer_stop_sequences(request)
             await self._record_async(
@@ -2183,6 +2391,12 @@ class _TrajectoryCore:
             if malformed_tool_error is not None:
                 if is_new_segment:
                     state.segments.append(segment)
+                elif (
+                    state.drift_policy.on_length_truncation == "continue"
+                    and segment.closed_reason == "length_truncation"
+                    and segment.turns[-1] is plan.parent
+                ):
+                    segment.closed_reason = None
                 segment.turns.append(turn)
                 segment.closed_reason = "malformed_tool_call"
                 state.latest_segment = segment
@@ -2260,6 +2474,12 @@ class _TrajectoryCore:
             def apply_commit() -> TITOCallResult:
                 if is_new_segment:
                     state.segments.append(segment)
+                elif (
+                    state.drift_policy.on_length_truncation == "continue"
+                    and segment.closed_reason == "length_truncation"
+                    and segment.turns[-1] is plan.parent
+                ):
+                    segment.closed_reason = None
                 segment.turns.append(turn)
                 state.latest_segment = segment
                 key = len(request.messages) + 1
@@ -2886,6 +3106,9 @@ class _TrajectoryCore:
             cause_origin=cause.origin if cause is not None else None,
         )
         state.terminalizing = True
+        if self._prefix_boundaries:
+            with state.prompt_prefix_lock:
+                _PROMPT_PREFIX_CACHE.put(state.prompt_prefix_key, None)
         return status, reason
 
     def _clear_termination_intent(self, state: _TrajectoryState) -> None:

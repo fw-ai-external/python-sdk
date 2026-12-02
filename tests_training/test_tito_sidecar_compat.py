@@ -15,7 +15,13 @@ import pytest
 from openai import AsyncOpenAI
 
 from tests_training.test_tito import FakeSampler, FakeRenderer
-from fireworks.training.sdk.tito import TITOSidecar, TITOChatRequest, TITOParsedAssistant, TrajectoryDriftPolicy
+from fireworks.training.sdk.tito import (
+    TITOError,
+    TITOSidecar,
+    TITOChatRequest,
+    TITOParsedAssistant,
+    TrajectoryDriftPolicy,
+)
 from fireworks.training.sdk.tito._artifact import _turn, _request, _turn_value, _request_value
 
 _ARGUMENTS = ('{ "z": 1, "a": {"y": 2, "b": 3} }', '{"path":"x","command":"ls"}')
@@ -348,5 +354,47 @@ async def test_bridge_container_can_reach_host_sidecar_without_host_networking()
             check=False,
         )
         assert completed.returncode == 0, completed.stderr
+    finally:
+        await sidecar.close()
+
+
+async def test_http_subclass_can_reject_before_sampling_and_idempotency():
+    seen = []
+
+    class Sidecar(TITOSidecar):
+        def _normalize_chat_request(self, payload, *, wire_request_body):
+            seen.append(wire_request_body)
+            if "unsupported_fixture_field" in payload:
+                raise TITOError("tito_fixture_request_rejected", 400, "unsupported field")
+            return super()._normalize_chat_request(payload, wire_request_body=wire_request_body)
+
+    renderer = _ToolRenderer()
+    output = [*renderer._text(renderer._tool_text({"tool_calls": _CALLS})), 3]
+    sampler = FakeSampler(outputs=(output,))
+    sidecar = Sidecar.from_deployment_sampler(
+        sampler, renderer=renderer, max_context_tokens=4096, max_output_tokens=512
+    )
+    await sidecar.start()
+    try:
+        trajectory = sidecar.create_trajectory()
+        url = f"{trajectory.openai_base_url}/chat/completions"
+        headers = {"authorization": f"Bearer {trajectory.api_key}", "idempotency-key": "fixture"}
+        accepted = {"messages": [{"role": "user", "content": "fixture"}]}
+        rejected = {**accepted, "unsupported_fixture_field": True}
+        async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
+            response = await client.post(url, json=rejected)
+            assert response.status_code == 401
+            assert not seen
+            response = await client.post(url, headers=headers, json=rejected)
+            assert response.status_code == 400
+            assert response.json()["error"]["code"] == "tito_fixture_request_rejected"
+            assert not sampler.calls
+            assert json.loads(seen[0]) == rejected
+            response = await client.post(url, headers=headers, json=accepted)
+            assert response.status_code == 200
+        artifact = await sidecar.finish_trajectory(trajectory.trajectory_id)
+        assert len(sampler.calls) == 1
+        assert len(artifact.segments[0].turns) == 1
+        assert artifact.metrics.counters["admission/normalization_reject"] == 1
     finally:
         await sidecar.close()

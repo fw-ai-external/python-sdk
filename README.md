@@ -125,6 +125,27 @@ asyncio.run(main())
 
 Functionality between the synchronous and asynchronous clients is otherwise identical.
 
+## Workload identity federation (private preview)
+
+> [!NOTE]
+> Private preview: the token endpoint must be enabled for your account.
+
+Workloads with an OIDC identity (Kubernetes, Azure, GCP, CI) can authenticate without a long-lived API key. The client exchanges the workload's token at `https://api.fireworks.ai/inference/v1/oauth/token` (or `<base_url>/v1/oauth/token` with a custom `base_url`; set `token_exchange_url` to override it) for a short-lived Fireworks API key, caches it, and refreshes it before it expires. The exchange uses the client's `http_client`, so proxy and TLS settings apply to it, and retries timeouts, connection errors, 429 and 5xx responses up to `max_retries` times. If the API rejects the key with a 401, the client exchanges for a new key and retries the request once.
+
+```python
+from fireworks import Fireworks
+from fireworks.lib.workload_identity import file_token_provider
+
+client = Fireworks(
+    workload_identity={
+        "provider": file_token_provider("/var/run/secrets/tokens/fireworks"),
+        "service_account_id": "my-service-account",  # optional; must match the configured binding
+    },
+)
+```
+
+`env_token_provider(name)`, `k8s_service_account_token_provider()` and `azure_federated_token_provider()` cover other sources, or pass `{"token_type": "jwt", "get_token": my_callable}`. `AsyncFireworks` accepts the same option. Exchange failures raise `WorkloadIdentityError`.
+
 ## Configuring account ID
 
 Many Fireworks API methods require an `account_id` parameter (e.g., dataset operations, fine-tuning jobs, deployments). You can configure this at the client level to avoid passing it to every method call.

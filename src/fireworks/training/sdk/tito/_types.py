@@ -435,12 +435,26 @@ class TrajectoryDriftPolicy:
     on_other_mismatch: Literal["new_segment", "reject"] = "new_segment"
     # Older Harbor versions still pass this keyword. Tree is the only runtime policy.
     lineage_mode: InitVar[Literal["tree", "linear"] | None] = None
+    # ``exact_join``: when the full render drifts from the sampled checkpoint,
+    # join the next messages onto the exact sampled tokens with the renderer's
+    # incremental junction instead of starting a new segment. Needs an
+    # incremental-capable renderer; otherwise the drift is handled as above.
+    on_token_drift: Literal["new_segment", "exact_join"] = "new_segment"
+    # ``continue``: when the next request continues a length-truncated
+    # completion, keep it in the same segment instead of starting a new one
+    # that repeats the history. The prompt must still extend the exact
+    # sampled tokens (directly or through ``on_token_drift``).
+    on_length_truncation: Literal["new_segment", "continue"] = "new_segment"
 
     def __post_init__(self, lineage_mode: Literal["tree", "linear"] | None) -> None:
         if self.max_masked_tokens < 0:
             raise ValueError("max_masked_tokens must be non-negative")
         if self.on_other_mismatch not in {"new_segment", "reject"}:
             raise ValueError(f"unknown mismatch disposition: {self.on_other_mismatch}")
+        if self.on_token_drift not in {"new_segment", "exact_join"}:
+            raise ValueError(f"unknown token drift disposition: {self.on_token_drift}")
+        if self.on_length_truncation not in {"new_segment", "continue"}:
+            raise ValueError(f"unknown length truncation disposition: {self.on_length_truncation}")
         if lineage_mode == "linear":
             warnings.warn(
                 "TITO linear lineage has been retired. This rollout uses tree lineage.",

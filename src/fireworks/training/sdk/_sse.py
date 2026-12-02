@@ -85,12 +85,22 @@ class _SSEDecoder:
     async def _aiter_chunks(stream: Any) -> Any:
         """Reassemble raw bytes into SSE chunks (delimited by blank lines)."""
         buf = bytearray()
+        pending_cr = False
         async for raw in stream.aiter_bytes():
+            if not raw:
+                continue
+            if pending_cr:
+                raw = b"\r" + raw
+            pending_cr = raw.endswith(b"\r")
+            if pending_cr:
+                raw = raw[:-1]
             for line in raw.splitlines(keepends=True):
                 buf += line
                 if buf.endswith((b"\r\r", b"\n\n", b"\r\n\r\n")):
                     yield bytes(buf)
                     buf = bytearray()
+        if pending_cr:
+            buf += b"\r"
         if buf:
             yield bytes(buf)
 
