@@ -21,9 +21,9 @@ from fireworks.training.sdk import (
     TITOParsedAssistant,
     TITOFailureTraceConfig,
 )
-from fireworks.training.sdk.sampling import _CompletionBody, _sampling_response_evidence
 from tests_training.test_tito import FakeSampler, FakeRenderer
 from fireworks.training.sdk.tito import _failure_trace
+from fireworks.training.sdk.sampling import _CompletionBody, _sampling_response_evidence
 from fireworks.training.sdk.tito._engine import _TrajectoryCore
 from fireworks.training.sdk.tito._failure_trace import _FailureTraceRecorder
 
