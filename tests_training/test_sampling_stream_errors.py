@@ -13,7 +13,7 @@ import pytest
 from openai import APIError, AsyncOpenAI
 from aiohttp import web
 
-from fireworks.training.sdk import TITOError, TITOSidecar, TITOFailureTraceConfig
+from fireworks.training.sdk import TITOError, TITOSidecar, TITOFailureTraceConfig, sampling
 from tests_training.test_tito import FakeSampler, FakeRenderer, _engine, _first_request
 from fireworks.training.sdk._sse import _SSEDecoder, _SSEProtocolError, _SSETruncationError
 from fireworks.training.sdk.tito import TITOChatRequest
@@ -158,6 +158,29 @@ async def test_malformed_json_is_not_hidden_by_a_later_complete_chunk() -> None:
             sampler.close()
 
 
+@pytest.mark.parametrize("limit", [32, 256])
+async def test_stream_decode_error_retains_bounded_evidence_and_closes(monkeypatch, limit: int) -> None:
+    monkeypatch.setattr(sampling, "_SSE_EVIDENCE_LIMIT", limit)
+    malformed = b"data: malformed-json\n\n"
+
+    class Reply(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield malformed
+            raise AssertionError("decoder read past the malformed event")
+
+    response = httpx.Response(200, stream=Reply())
+    sampler = DeploymentSampler(inference_url="https://api.example.com", model="synthetic", api_key="unused")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
+        monkeypatch.setattr(sampler, "_get_async_client", lambda: client)
+        with pytest.raises(_SSEProtocolError, match="invalid JSON") as failure:
+            await sampler.sample_with_prompt_tokens_result([1])
+        assert response.is_closed
+        assert failure.value._fireworks_sampled_response == {
+            "sse_body": malformed[:limit].decode(),
+            "body_truncated": True,
+        }
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("fault", [_ERROR, b"data: malformed-json\n\n"])
 async def test_error_stream_never_commits_a_turn(tmp_path: Any, stream: bool, fault: bytes) -> None:
@@ -300,6 +323,7 @@ async def test_valid_finish_usage_keepalives_and_post_done_boundary(finish: str)
         + _event({"choices": [], "usage": {"completion_tokens": 2}, "perf_metrics": {}})
         + _DONE
         + _ERROR
+        + b"data: \xff\r\n\r\n"
     )
     async with _upstream([wire]) as (url, calls):
         sampler = DeploymentSampler(inference_url=url, model="synthetic", api_key="unused")
@@ -336,6 +360,85 @@ async def test_fragmented_decoder_preserves_utf8_crlf_and_multiline_data() -> No
     assert len(events) == 1
     assert events[0].event == "message"
     assert json.loads(events[0].data) == {"text": "你好"}
+
+
+@pytest.mark.parametrize("fragment_size", [1, 7, 16384])
+async def test_incremental_completion_matches_buffered_result(fragment_size: int) -> None:
+    first_row = {"token_id": 197, "logprob": -0.123, "sampling_logprob": -0.234}
+    second_row = {"token_id": 3, "logprob": -0.512, "sampling_logprob": -0.625}
+    first = _event(
+        {
+            "id": "parity-test",
+            "choices": [
+                {
+                    "text": "你好",
+                    "token_ids": [197],
+                    "prompt_token_ids": [1],
+                    "logprobs": {"content": [first_row]},
+                }
+            ],
+        }
+    )
+    last = _event(
+        {
+            "choices": [
+                {
+                    "text": " 🙂\n",
+                    "token_ids": [3],
+                    "logprobs": {"content": [second_row]},
+                    "finish_reason": "length",
+                }
+            ],
+            "usage": {"completion_tokens": 2},
+            "perf_metrics": {"generation-duration": "0.05"},
+        }
+    )
+
+    async def sample(*, buffered: bool) -> dict[str, Any]:
+        class Reply(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                for part in (first + b": next\r\n", last):
+                    for offset in range(0, len(part), fragment_size):
+                        yield part[offset : offset + fragment_size]
+                    if part is not last:
+                        early_id = response.extensions.get("fireworks_upstream_response_id")
+                        assert early_id == (None if buffered else "parity-test")
+                yield _DONE + b": tail after [DONE]\r\n"
+
+        response = httpx.Response(200, stream=Reply())
+        sampler = DeploymentSampler(inference_url="https://api.example.com", model="synthetic", api_key="unused")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
+            sampler._get_async_client = lambda: client
+            if buffered:
+                async def post_buffered(*args):
+                    reply = await DeploymentSampler._post_completion(sampler, *args)
+                    await reply.aread()
+                    return reply
+
+                sampler._post_completion = post_buffered
+            try:
+                result, metrics = await sampler.async_completions_stream([1], logprobs=True)
+                assert response.is_closed
+                assert metrics.completion_tokens == 2
+                assert metrics.generation_duration == 0.05
+                return result
+            finally:
+                sampler.close()
+
+    expected = {
+        "id": "parity-test",
+        "choices": [
+            {
+                "text": "你好 🙂\n",
+                "token_ids": [197, 3],
+                "prompt_token_ids": [1],
+                "logprobs": {"content": [first_row, second_row]},
+                "finish_reason": "length",
+            }
+        ],
+        "usage": {"completion_tokens": 2},
+    }
+    assert await sample(buffered=False) == await sample(buffered=True) == expected
 
 
 @pytest.mark.parametrize("stream", [False, True])

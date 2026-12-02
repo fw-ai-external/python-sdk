@@ -7,6 +7,9 @@ Full Changelog: [v1.2.40...v1.2.41](https://github.com/fw-ai-external/python-sdk
 ### Features
 * **client (private preview):** authenticate with workload identity federation. Pass `workload_identity=` to `Fireworks` or `AsyncFireworks` to exchange an OIDC token from a file, environment variable or callable for a short-lived API key that is cached and refreshed before expiry.
 
+### Bug Fixes
+* **training-sdk:** parse deployment completion SSE events incrementally as bytes arrive (fixing `client_ttft` and chunk-split CRLF handling while preserving bounded decode-error evidence).
+
 ### Performance Improvements
 * **training-sdk:** reduce CPU overhead when redacting long strings in local TITO traces.
 * **training-sdk:** reduce memory kept by TITO by reusing matching prompt token IDs across full-history turns.

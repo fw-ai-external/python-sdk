@@ -9,8 +9,8 @@ import random
 import asyncio
 import logging
 from math import ceil
-from typing import TYPE_CHECKING, Any, List, Literal, Mapping, Iterator
-from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, List, Literal, Mapping, Iterator, AsyncIterator
+from contextlib import suppress, contextmanager
 from collections import deque
 from dataclasses import replace, dataclass
 
@@ -55,9 +55,34 @@ from fireworks.training.sdk.sampling_observability import (
 
 logger = logging.getLogger(__name__)
 
+_SSE_EVIDENCE_LIMIT = 16 * 1024 * 1024
+
+
+class _CompletionBody:
+    def __init__(self, response: httpx.Response) -> None:
+        self.prefix = bytearray()
+        self.complete = False
+        self._iterator = self._read(response)
+
+    async def _read(self, response: httpx.Response) -> AsyncIterator[bytes]:
+        async for raw in response.aiter_bytes():
+            remaining = _SSE_EVIDENCE_LIMIT + 1 - len(self.prefix)
+            if remaining:
+                self.prefix.extend(raw[:remaining])
+            # A buffered response delivers its whole decoded body in one chunk.
+            if response.is_closed:
+                self.complete = True
+            yield raw
+        self.complete = True
+
+    def aiter_bytes(self) -> AsyncIterator[bytes]:
+        return self._iterator
+
 
 @contextmanager
-def _sampling_response_evidence(response: httpx.Response, prompt: list[int]) -> Iterator[None]:
+def _sampling_response_evidence(
+    response: httpx.Response, prompt: list[int], body: _CompletionBody
+) -> Iterator[None]:
     """Keep HTTP-200 stream decoding failures distinct from transport failures."""
     try:
         yield
@@ -69,16 +94,10 @@ def _sampling_response_evidence(response: httpx.Response, prompt: list[int]) -> 
         if not isinstance(error, (_SSETruncationError, httpx.RequestError)):
             error._fireworks_http_status = response.status_code
         error._fireworks_prompt_token_ids = tuple(prompt)
-        # The HTTP client buffers the response before SSE decoding. Retain a
-        # bounded copy locally without adding payloads to attempt telemetry.
-        try:
-            limit = 16 * 1024 * 1024
-            error._fireworks_sampled_response = {
-                "sse_body": response.text[:limit],
-                "body_truncated": len(response.text) > limit,
-            }
-        except Exception:
-            pass  # Diagnostic access must preserve the original decode error.
+        error._fireworks_sampled_response = {
+            "sse_body": body.prefix[:_SSE_EVIDENCE_LIMIT].decode("utf-8", errors="replace"),
+            "body_truncated": not body.complete or len(body.prefix) > _SSE_EVIDENCE_LIMIT,
+        }
         raise
 
 
@@ -451,7 +470,7 @@ class DeploymentSampler(_RestClient):
             return False
         try:
             body = response.json()
-        except ValueError:
+        except (ValueError, httpx.ResponseNotRead):
             return False
         error = body.get("error") if isinstance(body, dict) else None
         if not isinstance(error, dict) or error.get("code") not in ("invalid_request_error", "INVALID_ARGUMENT"):
@@ -469,24 +488,22 @@ class DeploymentSampler(_RestClient):
             for field in ("top_sampling_logprobs", "top_sampling_format", "sampling_mask", "sample_extra_format")
         )
 
-    async def _post_completion(self, payload: dict, headers: Mapping[str, str], timeout: float) -> httpx.Response:
+    async def _post_completion(
+        self, payload: dict, headers: Mapping[str, str], timeout: float
+    ) -> httpx.Response:
         client = self._get_async_client()
-        request = client.build_request(
-            "POST", f"{self.base_url}/inference/v1/completions", headers=headers, json=payload, timeout=timeout
-        )
-        response = await client.send(request, stream=True)
-        try:
-            with _sampling_response_evidence(response, payload.get("prompt", [])):
-                await response.aread()
-        except BaseException:
-            try:
-                await response.aclose()
-            except Exception:
-                pass
-            raise
+        url = f"{self.base_url}/inference/v1/completions"
+        prompt = payload.get("prompt")
+        if isinstance(prompt, list) and len(prompt) >= 4096:
+            body = await asyncio.to_thread(
+                lambda: json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            )
+            request_headers = httpx.Headers(headers)
+            request_headers.setdefault("Content-Type", "application/json")
+            request = client.build_request("POST", url, headers=request_headers, content=body, timeout=timeout)
         else:
-            await response.aclose()
-        return response
+            request = client.build_request("POST", url, headers=headers, json=payload, timeout=timeout)
+        return await client.send(request, stream=True)
 
     @property
     def concurrency_controller(
@@ -615,206 +632,222 @@ class DeploymentSampler(_RestClient):
             except httpx.HTTPStatusError as exc:
                 resp = exc.response
 
-            if resp.status_code in (404, 425) and hotload_attempt < hotload_max_retries:
-                logger.info(
-                    "Deployment not ready (HTTP %d), retry %d/%d in %ds...",
-                    resp.status_code,
-                    hotload_attempt + 1,
-                    hotload_max_retries,
-                    int(hotload_retry_interval),
-                )
-                await asyncio.sleep(hotload_retry_interval)
-                continue
-
-            if parquet_capture and self._unsupported_parquet_capture(resp):
-                raise httpx.HTTPStatusError(
-                    "Deployment does not support Parquet sampling references; "
-                    "use a serving image that supports the requested Parquet sampling channels",
-                    request=resp.request,
-                    response=resp,
-                )
-            resp.raise_for_status()
-
-            with _sampling_response_evidence(resp, prompt):
-                accumulated_text = ""
-                accumulated_logprobs: list[dict] = []
-                accumulated_token_ids: list[int] | None = None
-                server_prompt_ids: list[int] | None = None
-                missing_token_ids = False
-                finish_reason = None
-                usage_info = None
-                routing_metadata = {}
-                perf_metrics_dict: dict[str, str] | None = None
-                first_token_time: float | None = None
-                upstream_response_id: str | None = None
-
-                decoder = _SSEDecoder()
-                async for sse in decoder.aiter_events(resp):
-                    if sse.event == "error":
-                        try:
-                            error_payload = json.loads(sse.data)
-                        except (ValueError, TypeError):
-                            error_payload = None
-                        if isinstance(error_payload, dict) and isinstance(error_payload.get("id"), str):
-                            upstream_response_id = error_payload["id"][:256]
-                            resp.extensions["fireworks_upstream_response_id"] = upstream_response_id
-                        error = _UpstreamStreamError(error_payload)
-                        error._fireworks_upstream_response_id = upstream_response_id
-                        raise error
-                    if sse.data.strip() == "[DONE]":
-                        break
-                    if not sse.data.strip():
-                        continue
-
-                    try:
-                        chunk = json.loads(sse.data)
-                    except (ValueError, TypeError) as exc:
-                        if sse.event in {"ping", "heartbeat", "keepalive"}:
-                            continue
-                        raise _SSEProtocolError("invalid JSON in completion stream") from exc
-
-                    if not isinstance(chunk, dict):
-                        raise _SSEProtocolError("completion stream event must be an object")
-
-                    if upstream_response_id is None and isinstance(chunk.get("id"), str):
-                        upstream_response_id = chunk["id"][:256]
-                        resp.extensions["fireworks_upstream_response_id"] = upstream_response_id
-                    if chunk.get("error") is not None:
-                        error = _UpstreamStreamError(chunk)
-                        error._fireworks_upstream_response_id = upstream_response_id
-                        raise error
-                    if chunk.get("usage") is not None and not isinstance(chunk["usage"], dict):
-                        raise _SSEProtocolError("completion usage must be an object")
-                    if not isinstance(chunk.get("choices", []), list) or any(
-                        not isinstance(choice, dict) for choice in chunk.get("choices", [])
-                    ):
-                        raise _SSEProtocolError("completion choices must be a list of objects")
-
-                    for choice in chunk.get("choices", []):
-                        if choice.get("index", 0) != 0:
-                            raise _SSEProtocolError("streaming completions require n=1")
-                        routing_metadata.update(
-                            {key: choice[key] for key in _STORAGE_REFERENCE_FIELDS if key in choice}
+            try:
+                retry_hotload = resp.status_code in (404, 425) and hotload_attempt < hotload_max_retries
+                if not retry_hotload:
+                    if resp.status_code >= 400:
+                        # Preserve headers and status if the error body disconnects.
+                        with suppress(httpx.RequestError):
+                            await resp.aread()
+                    if parquet_capture and self._unsupported_parquet_capture(resp):
+                        raise httpx.HTTPStatusError(
+                            "Deployment does not support Parquet sampling references; "
+                            "use a serving image that supports the requested Parquet sampling channels",
+                            request=resp.request,
+                            response=resp,
                         )
-                        text_delta = choice.get("text", "")
-                        if text_delta:
-                            if first_token_time is None:
-                                first_token_time = time.monotonic()
-                            accumulated_text += text_delta
+                    resp.raise_for_status()
+                    body = _CompletionBody(resp)
+                    with _sampling_response_evidence(resp, prompt, body):
+                        return await self._consume_completion_stream(resp, payload, prompt_len, t0, body)
+            finally:
+                with suppress(httpx.RequestError):
+                    await resp.aclose()
 
-                        lp = choice.get("logprobs")
-                        content = lp.get("content") if isinstance(lp, dict) else None
-                        if lp and isinstance(lp, dict):
-                            if isinstance(content, list):
-                                accumulated_logprobs.extend(content)
-
-                        token_ids = choice.get("token_ids")
-                        if token_ids is not None:
-                            if not isinstance(token_ids, list) or any(type(token) is not int for token in token_ids):
-                                raise _SSEProtocolError("completion token_ids must be a list of integers")
-                            if content is not None:
-                                if not isinstance(content, list) or len(content) != len(token_ids):
-                                    raise _SSEProtocolError("completion token IDs and logprobs are not aligned")
-                                if any(
-                                    not isinstance(row, dict)
-                                    or (row.get("token_id") is not None and row["token_id"] != token)
-                                    for token, row in zip(token_ids, content)
-                                ):
-                                    raise _SSEProtocolError("completion token IDs disagree with logprob token IDs")
-                            if accumulated_token_ids is None:
-                                accumulated_token_ids = []
-                            accumulated_token_ids.extend(token_ids)
-                        elif text_delta or content:
-                            missing_token_ids = True
-
-                        prompt_ids = choice.get("prompt_token_ids")
-                        if prompt_ids is not None:
-                            if not isinstance(prompt_ids, list) or any(type(token) is not int for token in prompt_ids):
-                                raise _SSEProtocolError("prompt_token_ids must be a list of integers")
-                            if server_prompt_ids is not None and prompt_ids != server_prompt_ids:
-                                raise _SSEProtocolError("prompt token IDs changed within the completion stream")
-                            server_prompt_ids = prompt_ids
-
-                        fr = choice.get("finish_reason")
-                        if fr:
-                            if fr not in ("stop", "length", "tool_calls"):
-                                error = _UpstreamStreamError(finish_reason=fr)
-                                error._fireworks_upstream_response_id = upstream_response_id
-                                raise error
-                            finish_reason = fr
-
-                    if "usage" in chunk:
-                        usage_info = chunk["usage"]
-
-                    # perf_metrics is patched into the final chunk by the server
-                    # (with is_completed=True, so it has full timing data).
-                    if "perf_metrics" in chunk:
-                        perf_metrics_dict = chunk["perf_metrics"]
-
-                if finish_reason is None:
-                    raise _SSETruncationError("inference stream ended without a successful finish reason")
-
-                if missing_token_ids or accumulated_token_ids is None or server_prompt_ids is None:
-                    raise _SSEProtocolError(
-                        "deployment did not return complete token IDs; serving must support return_token_ids and prompt_token_ids"
-                    )
-                if payload.get("logprobs") and len(accumulated_logprobs) != len(accumulated_token_ids):
-                    raise _SSEProtocolError("completion token IDs and logprobs are not aligned")
-                generated_count = usage_info.get("completion_tokens") if usage_info else None
-                echo_count = payload.get("echo_last")
-                if echo_count is None:
-                    echo_count = len(server_prompt_ids) if payload.get("echo") else 0
-                if type(generated_count) is int and type(echo_count) is int:
-                    expected_count = generated_count + min(echo_count, len(server_prompt_ids))
-                    if len(accumulated_token_ids) != expected_count:
-                        raise _SSEProtocolError("completion token count disagrees with usage")
-
-                client_ttft = (first_token_time - t0) if first_token_time else None
-                elapsed = time.monotonic() - t0
-                completion_tokens = usage_info.get("completion_tokens") if usage_info else None
-
-                # Build ServerMetrics: prefer perf_metrics from final chunk
-                # (has complete timing), fall back to HTTP headers (partial).
-                # The final perf-metrics event contains the most complete timing
-                # values, while gateway correlation facts such as x-request-id are
-                # response-header-only. Preserve both in one attributable record.
-                metrics_source = {**dict(resp.headers), **(perf_metrics_dict or {})}
-                server_metrics = ServerMetrics.from_headers(
-                    metrics_source,
-                    client_ttft=client_ttft,
-                    http_status_code=resp.status_code,
-                    client_latency=elapsed,
-                    completion_tokens=(
-                        completion_tokens
-                        if isinstance(completion_tokens, int) and not isinstance(completion_tokens, bool)
-                        else None
-                    ),
-                )
-
-                assembled_choice: dict[str, Any] = {
-                    "text": accumulated_text,
-                    "finish_reason": finish_reason,
-                    "token_ids": accumulated_token_ids,
-                    "prompt_token_ids": server_prompt_ids,
-                }
-                assembled_choice.update(routing_metadata)
-                if accumulated_logprobs:
-                    assembled_choice["logprobs"] = {"content": accumulated_logprobs}
-                result: dict[str, Any] = {"choices": [assembled_choice]}
-                if upstream_response_id is not None:
-                    result["id"] = upstream_response_id
-                if usage_info:
-                    result["usage"] = usage_info
-
-                logger.debug(
-                    "Stream completions: prompt=%d, text_len=%d, %.1fs",
-                    prompt_len,
-                    len(accumulated_text),
-                    elapsed,
-                )
-                return result, server_metrics
+            logger.info(
+                "Deployment not ready (HTTP %d), retry %d/%d in %ds...",
+                resp.status_code,
+                hotload_attempt + 1,
+                hotload_max_retries,
+                int(hotload_retry_interval),
+            )
+            await asyncio.sleep(hotload_retry_interval)
 
         raise RuntimeError("Exhausted hotload retries in streaming mode")
+
+    async def _consume_completion_stream(
+        self, resp: httpx.Response, payload: dict, prompt_len: int, t0: float, body: _CompletionBody
+    ) -> tuple[dict[str, Any], ServerMetrics]:
+        accumulated_text = ""
+        accumulated_logprobs: list[dict] = []
+        accumulated_token_ids: list[int] | None = None
+        server_prompt_ids: list[int] | None = None
+        missing_token_ids = False
+        finish_reason = None
+        usage_info = None
+        routing_metadata = {}
+        perf_metrics_dict: dict[str, str] | None = None
+        first_token_time: float | None = None
+        upstream_response_id: str | None = None
+
+        decoder = _SSEDecoder()
+        async for sse in decoder.aiter_events(body):
+            if sse.event == "error":
+                try:
+                    error_payload = json.loads(sse.data)
+                except (ValueError, TypeError):
+                    error_payload = None
+                if isinstance(error_payload, dict) and isinstance(error_payload.get("id"), str):
+                    upstream_response_id = error_payload["id"][:256]
+                    resp.extensions["fireworks_upstream_response_id"] = upstream_response_id
+                error = _UpstreamStreamError(error_payload)
+                error._fireworks_upstream_response_id = upstream_response_id
+                raise error
+            if sse.data.strip() == "[DONE]":
+                # Ignore post-terminal SSE data while consuming the HTTP body for transport errors and reuse.
+                async for _ in body.aiter_bytes():
+                    pass
+                break
+            if not sse.data.strip():
+                continue
+
+            try:
+                chunk = json.loads(sse.data)
+            except (ValueError, TypeError) as exc:
+                if sse.event in {"ping", "heartbeat", "keepalive"}:
+                    continue
+                raise _SSEProtocolError("invalid JSON in completion stream") from exc
+
+            if not isinstance(chunk, dict):
+                raise _SSEProtocolError("completion stream event must be an object")
+
+            if upstream_response_id is None and isinstance(chunk.get("id"), str):
+                upstream_response_id = chunk["id"][:256]
+                resp.extensions["fireworks_upstream_response_id"] = upstream_response_id
+            if chunk.get("error") is not None:
+                error = _UpstreamStreamError(chunk)
+                error._fireworks_upstream_response_id = upstream_response_id
+                raise error
+            if chunk.get("usage") is not None and not isinstance(chunk["usage"], dict):
+                raise _SSEProtocolError("completion usage must be an object")
+            if not isinstance(chunk.get("choices", []), list) or any(
+                not isinstance(choice, dict) for choice in chunk.get("choices", [])
+            ):
+                raise _SSEProtocolError("completion choices must be a list of objects")
+
+            for choice in chunk.get("choices", []):
+                if choice.get("index", 0) != 0:
+                    raise _SSEProtocolError("streaming completions require n=1")
+                routing_metadata.update(
+                    {key: choice[key] for key in _STORAGE_REFERENCE_FIELDS if key in choice}
+                )
+                text_delta = choice.get("text", "")
+                if text_delta:
+                    if first_token_time is None:
+                        first_token_time = time.monotonic()
+                    accumulated_text += text_delta
+
+                lp = choice.get("logprobs")
+                content = lp.get("content") if isinstance(lp, dict) else None
+                if lp and isinstance(lp, dict):
+                    if isinstance(content, list):
+                        accumulated_logprobs.extend(content)
+
+                token_ids = choice.get("token_ids")
+                if token_ids is not None:
+                    if not isinstance(token_ids, list) or any(type(token) is not int for token in token_ids):
+                        raise _SSEProtocolError("completion token_ids must be a list of integers")
+                    if content is not None:
+                        if not isinstance(content, list) or len(content) != len(token_ids):
+                            raise _SSEProtocolError("completion token IDs and logprobs are not aligned")
+                        if any(
+                            not isinstance(row, dict)
+                            or (row.get("token_id") is not None and row["token_id"] != token)
+                            for token, row in zip(token_ids, content)
+                        ):
+                            raise _SSEProtocolError("completion token IDs disagree with logprob token IDs")
+                    if accumulated_token_ids is None:
+                        accumulated_token_ids = []
+                    accumulated_token_ids.extend(token_ids)
+                elif text_delta or content:
+                    missing_token_ids = True
+
+                prompt_ids = choice.get("prompt_token_ids")
+                if prompt_ids is not None:
+                    if not isinstance(prompt_ids, list) or any(type(token) is not int for token in prompt_ids):
+                        raise _SSEProtocolError("prompt_token_ids must be a list of integers")
+                    if server_prompt_ids is not None and prompt_ids != server_prompt_ids:
+                        raise _SSEProtocolError("prompt token IDs changed within the completion stream")
+                    server_prompt_ids = prompt_ids
+
+                fr = choice.get("finish_reason")
+                if fr:
+                    if fr not in ("stop", "length", "tool_calls"):
+                        error = _UpstreamStreamError(finish_reason=fr)
+                        error._fireworks_upstream_response_id = upstream_response_id
+                        raise error
+                    finish_reason = fr
+
+            if "usage" in chunk:
+                usage_info = chunk["usage"]
+
+            # perf_metrics is patched into the final chunk by the server
+            # (with is_completed=True, so it has full timing data).
+            if "perf_metrics" in chunk:
+                perf_metrics_dict = chunk["perf_metrics"]
+
+        if finish_reason is None:
+            raise _SSETruncationError("inference stream ended without a successful finish reason")
+
+        if missing_token_ids or accumulated_token_ids is None or server_prompt_ids is None:
+            raise _SSEProtocolError(
+                "deployment did not return complete token IDs; serving must support return_token_ids and prompt_token_ids"
+            )
+        if payload.get("logprobs") and len(accumulated_logprobs) != len(accumulated_token_ids):
+            raise _SSEProtocolError("completion token IDs and logprobs are not aligned")
+        generated_count = usage_info.get("completion_tokens") if usage_info else None
+        echo_count = payload.get("echo_last")
+        if echo_count is None:
+            echo_count = len(server_prompt_ids) if payload.get("echo") else 0
+        if type(generated_count) is int and type(echo_count) is int:
+            expected_count = generated_count + min(echo_count, len(server_prompt_ids))
+            if len(accumulated_token_ids) != expected_count:
+                raise _SSEProtocolError("completion token count disagrees with usage")
+
+        client_ttft = (first_token_time - t0) if first_token_time else None
+        elapsed = time.monotonic() - t0
+        completion_tokens = usage_info.get("completion_tokens") if usage_info else None
+
+        # Build ServerMetrics: prefer perf_metrics from final chunk
+        # (has complete timing), fall back to HTTP headers (partial).
+        # The final perf-metrics event contains the most complete timing
+        # values, while gateway correlation facts such as x-request-id are
+        # response-header-only. Preserve both in one attributable record.
+        metrics_source = {**dict(resp.headers), **(perf_metrics_dict or {})}
+        server_metrics = ServerMetrics.from_headers(
+            metrics_source,
+            client_ttft=client_ttft,
+            http_status_code=resp.status_code,
+            client_latency=elapsed,
+            completion_tokens=(
+                completion_tokens
+                if isinstance(completion_tokens, int) and not isinstance(completion_tokens, bool)
+                else None
+            ),
+        )
+
+        assembled_choice: dict[str, Any] = {
+            "text": accumulated_text,
+            "finish_reason": finish_reason,
+            "token_ids": accumulated_token_ids,
+            "prompt_token_ids": server_prompt_ids,
+        }
+        assembled_choice.update(routing_metadata)
+        if accumulated_logprobs:
+            assembled_choice["logprobs"] = {"content": accumulated_logprobs}
+        result: dict[str, Any] = {"choices": [assembled_choice]}
+        if upstream_response_id is not None:
+            result["id"] = upstream_response_id
+        if usage_info:
+            result["usage"] = usage_info
+
+        logger.debug(
+            "Stream completions: prompt=%d, text_len=%d, %.1fs",
+            prompt_len,
+            len(accumulated_text),
+            elapsed,
+        )
+        return result, server_metrics
 
     @staticmethod
     def _extract_logprobs(
