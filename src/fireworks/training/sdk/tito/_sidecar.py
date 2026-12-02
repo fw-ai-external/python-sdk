@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import stat
 import time
 import uuid
+import socket
 import asyncio
 import secrets
 import ipaddress
@@ -122,6 +124,8 @@ class TITOSidecar:
         self._site: Any = None
         self._base_url: str | None = None
         self._port: int = 0
+        self._unix_socket: tuple[Path, int, int] | None = None
+        self._unix_on_chat_outcome: Callable[[str, str | None], None] | None = None
 
     @property
     def port(self) -> int:
@@ -373,6 +377,61 @@ class TITOSidecar:
             return
         from aiohttp import web
 
+        def address(site: Any) -> tuple[str, int]:
+            sockets = site._server.sockets  # noqa: SLF001 - aiohttp exposes no bound-port API
+            bound_port = int(sockets[0].getsockname()[1])
+            host = f"[{self._bind_address}]" if ":" in self._bind_address else self._bind_address
+            return f"http://{host}:{bound_port}", bound_port
+
+        await self._start_site(lambda runner: web.TCPSite(runner, self._bind_address, port), address)
+
+    async def _start_unix(
+        self,
+        path: Path,
+        *,
+        forwarded_port: int,
+        on_chat_outcome: Callable[[str, str | None], None] | None = None,
+    ) -> None:
+        """Serve one private Unix socket and advertise the sandbox loopback forwarder."""
+        if self._runner is not None:
+            raise RuntimeError("TITO sidecar is already running")
+        if type(forwarded_port) is not int or not 1 <= forwarded_port <= 65535:
+            raise ValueError("forwarded_port must be a valid TCP port")
+        if not path.is_absolute():
+            raise ValueError("TITO Unix socket path must be absolute")
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(path)
+        # The caller owns the private directory for this listener's lifetime.
+        parent_mode = path.parent.lstat().st_mode
+        if not stat.S_ISDIR(parent_mode) or stat.S_IMODE(parent_mode) != 0o700:
+            raise ValueError("TITO Unix socket directory must have mode 0700")
+        # lazy: listener dependencies are only needed when serving HTTP.
+        from aiohttp import web
+
+        def address(_site: Any) -> tuple[str, int]:
+            self._unix_on_chat_outcome = on_chat_outcome
+            return f"http://127.0.0.1:{forwarded_port}", 0
+
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            # Record ownership before any await so cancellation cannot strand a bound path.
+            listener.bind(str(path))
+            info = path.lstat()
+            self._unix_socket = (path, info.st_dev, info.st_ino)
+            path.chmod(0o600)
+            await self._start_site(lambda runner: web.SockSite(runner, listener), address)
+        except BaseException:
+            listener.close()
+            self._unlink_unix_socket()
+            raise
+
+    async def _start_site(
+        self,
+        make_site: Callable[[Any], Any],
+        address: Callable[[Any], tuple[str, int]],
+    ) -> None:
+        from aiohttp import web
+
         # A long agent history can legitimately exceed aiohttp's 1 MiB default
         # before it reaches the sidecar's exact token budget check.
         application = web.Application(client_max_size=self._MAX_HTTP_REQUEST_BYTES)
@@ -382,20 +441,34 @@ class TITOSidecar:
         )
         application.router.add_get("/trajectories/{trajectory_id}/v1/models", self._handle_openai_models)
         runner = web.AppRunner(application)
-        await runner.setup()
-        site = web.TCPSite(runner, self._bind_address, port)
         try:
+            await runner.setup()
+            site = make_site(runner)
             await site.start()
+            base_url, bound_port = address(site)
         except BaseException:
-            await runner.cleanup()
+            try:
+                await runner.cleanup()
+            finally:
+                self._unlink_unix_socket()
             raise
-        sockets = site._server.sockets  # noqa: SLF001 - aiohttp exposes no bound-port API
-        bound_port = sockets[0].getsockname()[1]
         self._runner = runner
         self._site = site
-        self._port = int(bound_port)
-        host = f"[{self._bind_address}]" if ":" in self._bind_address else self._bind_address
-        self._base_url = f"http://{host}:{bound_port}"
+        self._port = bound_port
+        self._base_url = base_url
+
+    def _unlink_unix_socket(self) -> None:
+        if self._unix_socket is None:
+            return
+        path, device, inode = self._unix_socket
+        self._unix_socket = None
+        self._unix_on_chat_outcome = None
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == (device, inode):
+            path.unlink(missing_ok=True)
 
     async def _write_error(self, request: Any, error: TITOError) -> Any:
         from aiohttp import web
@@ -452,28 +525,40 @@ class TITOSidecar:
             }
         )
 
-    async def _handle_openai_chat(self, request: Any) -> Any:
-        response = await self._serve_openai_chat(request)
-        if self._on_chat_outcome is not None:
-            self._on_chat_outcome(response.headers.get("x-fireworks-error-code"))
-        return response
-
     def _normalize_chat_request(
         self, payload: Mapping[str, Any], *, wire_request_body: str | None
     ) -> TITOChatRequest:
         """Admit one decoded, authenticated chat request before sampling."""
         return TITOChatRequest.from_openai(payload, wire_request_body=wire_request_body)
 
-    async def _serve_openai_chat(self, request: Any) -> Any:
-        from aiohttp import web
-
+    async def _handle_openai_chat(self, request: Any) -> Any:
         started_at = time.time()
         transport_started_at = time.monotonic()
         try:
             trajectory_id = self._authenticate_trajectory(request)
             engine = self._engine_for(trajectory_id)
         except TITOError as exc:
-            return await self._write_error(request, exc)
+            response = await self._write_error(request, exc)
+        else:
+            response = await self._serve_openai_chat(
+                request, trajectory_id, engine, started_at, transport_started_at
+            )
+            if self._unix_on_chat_outcome is not None and trajectory_id in self._engines:
+                self._unix_on_chat_outcome(trajectory_id, response.headers.get("x-fireworks-error-code"))
+        if self._on_chat_outcome is not None:
+            self._on_chat_outcome(response.headers.get("x-fireworks-error-code"))
+        return response
+
+    async def _serve_openai_chat(
+        self,
+        request: Any,
+        trajectory_id: str,
+        engine: TITOTrajectoryEngine,
+        started_at: float,
+        transport_started_at: float,
+    ) -> Any:
+        from aiohttp import web
+
         wire_request_body: str | None = None
         payload: Any = None
         try:
@@ -729,7 +814,10 @@ class TITOSidecar:
 
     async def close(self) -> None:
         if self._runner is not None:
-            await self._runner.cleanup()
+            try:
+                await self._runner.cleanup()
+            finally:
+                self._unlink_unix_socket()
             self._runner = None
             self._site = None
             self._port = 0
