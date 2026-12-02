@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import json
 import time
@@ -66,11 +67,21 @@ from fireworks.training.sdk.sampling_observability import (
 
 logger = logging.getLogger(__name__)
 
-# Rendering and durable debug writes are deliberately bounded and separated.
-# One render worker preserves the renderer/tokenizer's existing serialized
-# execution contract while allowing HTTP keepalives and other trajectories to
-# keep making progress on the asyncio loop.
-_TITO_RENDER_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tito-render")
+def _tito_render_workers() -> int:
+    raw = os.environ.get("FIREWORKS_TITO_RENDER_WORKERS", "1")
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 1
+
+
+# Custom renderers and tokenizers are serial by default. Only set the
+# override with renderers and tokenizers that support concurrent calls.
+_TITO_RENDER_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_tito_render_workers(),
+    thread_name_prefix="tito-render",
+)
+# Keep durable writes and observer callbacks in submission order.
 _TITO_OBSERVER_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tito-observer")
 
 

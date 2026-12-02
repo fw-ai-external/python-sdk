@@ -42,7 +42,7 @@ from fireworks.training.sdk.sampling import (
 )
 from fireworks.training.sdk.tito_debug import TITOLocalDebugSink, TITOLocalDebugConfig
 from fireworks.training.sdk.tito._types import _freeze_json, _copy_json_in_order
-from fireworks.training.sdk.tito._engine import _TrajectoryCore
+from fireworks.training.sdk.tito._engine import _TrajectoryCore, _tito_render_workers
 
 
 def test_public_sidecar_import_does_not_load_torch_or_trainer_stack() -> None:
@@ -3654,3 +3654,14 @@ async def test_tree_queues_sibling_forks_and_uses_the_correct_routing_prefix(res
         if turn.prompt_routing_matrices is not None:
             assert turn.prompt_routing_start + len(turn.prompt_routing_matrices) == len(turn.exact_prompt_ids) - 1
         assert turn.sampling_logprobs == (-0.2, -0.2)
+
+
+@pytest.mark.parametrize("value, expected", [(None, 1), ("1", 1), ("3", 3), ("0", 1), ("invalid", 1)])
+def test_tito_render_workers_require_an_explicit_override(
+    monkeypatch: pytest.MonkeyPatch, value: str | None, expected: int
+) -> None:
+    if value is None:
+        monkeypatch.delenv("FIREWORKS_TITO_RENDER_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("FIREWORKS_TITO_RENDER_WORKERS", value)
+    assert _tito_render_workers() == expected
