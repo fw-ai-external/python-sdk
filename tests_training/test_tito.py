@@ -43,6 +43,7 @@ from fireworks.training.sdk.sampling import (
 from fireworks.training.sdk.tito_debug import TITOLocalDebugSink, TITOLocalDebugConfig
 from fireworks.training.sdk.tito._types import _freeze_json, _copy_json_in_order
 from fireworks.training.sdk.tito._engine import _TrajectoryCore, _tito_render_workers
+from fireworks.training.sdk.tito._prefix_cache import _PROMPT_PREFIX_CACHE, _PrefixEntry, _PromptPrefixCache
 
 
 def test_public_sidecar_import_does_not_load_torch_or_trainer_stack() -> None:
@@ -3665,3 +3666,98 @@ def test_tito_render_workers_require_an_explicit_override(
     else:
         monkeypatch.setenv("FIREWORKS_TITO_RENDER_WORKERS", value)
     assert _tito_render_workers() == expected
+
+
+@pytest.mark.parametrize("post_processor_kind", ["template", "byte_level"])
+async def test_per_trajectory_prefix_cache_reuses_exact_tokens_without_cross_trajectory_thrash(
+    post_processor_kind: str,
+) -> None:
+    tokenizers = pytest.importorskip("tokenizers")
+    AddedToken = tokenizers.AddedToken
+    Tokenizer = tokenizers.Tokenizer
+    models = tokenizers.models
+    pre_tokenizers = tokenizers.pre_tokenizers
+    processors = tokenizers.processors
+
+    class _FakeHFTokenizer:
+        def __init__(self) -> None:
+            self.split_special_tokens = False
+            self.encode_calls: list[str] = []
+            bt = Tokenizer(models.WordLevel({"[UNK]": 0, "alpha": 1, "beta": 2, "gamma": 3, "user": 4, "assistant": 5}, unk_token="[UNK]"))
+            bt.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+            bt.post_processor = (
+                processors.TemplateProcessing(single="$A", pair="$A $B:1")
+                if post_processor_kind == "template"
+                else processors.ByteLevel(trim_offsets=False)
+            )
+            bt.add_special_tokens([AddedToken("<|turn|>", special=True, normalized=False)])
+            self.backend_tokenizer = bt
+
+        def __call__(self, text: str, *, add_special_tokens: bool = False, return_offsets_mapping=False):
+            self.encode_calls.append(text)
+            encoded = self.backend_tokenizer.encode(text, add_special_tokens=add_special_tokens)
+            return {"input_ids": encoded.ids, "offset_mapping": encoded.offsets}
+
+    class _PrefixRenderer(FakeRenderer):
+        prompt_prefix_boundaries = ("<|turn|>",)
+
+        def __init__(self, tokenizer: _FakeHFTokenizer) -> None:
+            super().__init__()
+            self.tokenizer = tokenizer
+
+        def render_conversation_text(self, request: TITOChatRequest) -> str:
+            return "".join(f"<|turn|> {m['role']} {m.get('content', '')} " for m in request.messages) + "<|turn|> assistant "
+
+        def render_conversation_tokens(self, request: TITOChatRequest) -> Sequence[int]:
+            return tuple(self.tokenizer(self.render_conversation_text(request), add_special_tokens=False)["input_ids"])
+
+    tok = _FakeHFTokenizer()
+    renderer = _PrefixRenderer(tok)
+    core_a = _TrajectoryCore(FakeSampler(outputs=([1], [2])), renderer, max_context_tokens=128, max_output_tokens=16)  # type: ignore[arg-type]
+    core_b = _TrajectoryCore(FakeSampler(outputs=([1], [2])), renderer, max_context_tokens=128, max_output_tokens=16)  # type: ignore[arg-type]
+    tid_a = core_a.create_trajectory()
+    tid_b = core_b.create_trajectory()
+    state_a, state_b = core_a._state, core_b._state
+    assert state_a is not None and state_b is not None
+
+    req_a1 = _request(({"role": "user", "content": "alpha"},))
+    req_b1 = _request(({"role": "user", "content": "beta"},))
+    req_a2 = _request(({"role": "user", "content": "alpha"}, {"role": "assistant", "content": "gamma"}, {"role": "user", "content": "beta"}))
+    req_b2 = _request(({"role": "user", "content": "beta"}, {"role": "assistant", "content": "alpha"}, {"role": "user", "content": "gamma"}))
+
+    assert await core_a._render_full(state_a, req_a1) == renderer.render_conversation_tokens(req_a1)
+    assert await core_b._render_full(state_b, req_b1) == renderer.render_conversation_tokens(req_b1)
+    tok.encode_calls.clear()
+    got_a2 = await core_a._render_full(state_a, req_a2)
+    got_b2 = await core_b._render_full(state_b, req_b2)
+    assert len(tok.encode_calls) == 2
+    if post_processor_kind == "template":
+        assert not tok.encode_calls[0].startswith("<|turn|> user alpha ")
+        assert not tok.encode_calls[1].startswith("<|turn|> user beta ")
+    else:
+        assert tok.encode_calls[0].startswith("<|turn|> user alpha ")
+        assert tok.encode_calls[1].startswith("<|turn|> user beta ")
+    assert got_a2 == renderer.render_conversation_tokens(req_a2)
+    assert got_b2 == renderer.render_conversation_tokens(req_b2)
+
+    # Unsafe tokenizer settings fail closed to full rendering.
+    tok.split_special_tokens = True
+    core_unsafe = _TrajectoryCore(FakeSampler(outputs=([1],)), renderer, max_context_tokens=128, max_output_tokens=16)  # type: ignore[arg-type]
+    assert not core_unsafe._prefix_boundaries
+    core_a.finish(tid_a)
+    core_b.finish(tid_b)
+
+    assert _PROMPT_PREFIX_CACHE.get(state_a.prompt_prefix_key) is None
+    assert _PROMPT_PREFIX_CACHE.get(state_b.prompt_prefix_key) is None
+
+
+def test_prompt_prefix_cache_evicts_across_engines() -> None:
+    cache = _PromptPrefixCache(max_bytes=20)
+    entry = _PrefixEntry("prefix", (1, 2), (), 10)
+    a, b, c = object(), object(), object()
+    cache.put(a, entry)
+    cache.put(b, entry)
+    assert cache.get(a) is entry
+    cache.put(c, entry)
+    assert cache.get(b) is None
+    assert cache.get(a) is cache.get(c) is entry

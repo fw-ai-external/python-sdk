@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import logging
 import secrets
+import threading
 import traceback
 from types import MappingProxyType
 from typing import Any, Literal, Mapping, Callable, Protocol, Sequence
@@ -57,6 +58,7 @@ from fireworks.training.sdk.tito._types import (
     _has_exact_tool_sample,
     _is_retained_tool_reason,
 )
+from fireworks.training.sdk.tito._prefix_cache import _PROMPT_PREFIX_CACHE, _encode_prompt, _resolve_prefix_boundaries
 from fireworks.training.sdk.tito._failure_trace import _FailureTraceRecorder
 from fireworks.training.sdk.tito._native_runtime import require_native
 from fireworks.training.sdk.sampling_observability import (
@@ -144,6 +146,8 @@ class _TrajectoryState:
     termination_intent: _TerminationIntent | None = None
     last_policy_commit_at: float | None = None
     sampler_calls: int = 0
+    prompt_prefix_key: object = field(default_factory=object)
+    prompt_prefix_lock: threading.Lock = field(default_factory=threading.Lock)
     metrics: _MetricAccumulator = field(default_factory=_MetricAccumulator)
 
 
@@ -268,6 +272,7 @@ class _TrajectoryCore:
         self._native = require_native()
         self.sampler = sampler
         self.renderer = renderer
+        self._prefix_boundaries = _resolve_prefix_boundaries(renderer)
         self.prompt_mode = prompt_mode
         self.max_context_tokens = max_context_tokens
         self.max_output_tokens = max_output_tokens
@@ -483,6 +488,26 @@ class _TrajectoryCore:
             raise cancelled
         return result
 
+    def _render_with_prefix_cache(
+        self,
+        state: _TrajectoryState,
+        request: TITOChatRequest,
+    ) -> Sequence[int]:
+        if not self._prefix_boundaries:
+            return self.renderer.render_conversation_tokens(request)
+        text = self.renderer.render_conversation_text(request)  # type: ignore[attr-defined]
+        ids, retained = _encode_prompt(
+            self.renderer.tokenizer,  # type: ignore[attr-defined]
+            text,
+            self._prefix_boundaries,
+            _PROMPT_PREFIX_CACHE.get(state.prompt_prefix_key),
+            self.max_context_tokens,
+        )
+        with state.prompt_prefix_lock:
+            if not state.terminalizing:
+                _PROMPT_PREFIX_CACHE.put(state.prompt_prefix_key, retained)
+        return ids
+
     async def _render_full(
         self,
         state: _TrajectoryState,
@@ -496,7 +521,7 @@ class _TrajectoryCore:
             queue_seconds.append(time.monotonic() - submitted_at)
             started_at = time.monotonic()
             try:
-                return self.renderer.render_conversation_tokens(request)
+                return self._render_with_prefix_cache(state, request)
             finally:
                 render_seconds.append(time.monotonic() - started_at)
 
@@ -2900,6 +2925,9 @@ class _TrajectoryCore:
             cause_origin=cause.origin if cause is not None else None,
         )
         state.terminalizing = True
+        if self._prefix_boundaries:
+            with state.prompt_prefix_lock:
+                _PROMPT_PREFIX_CACHE.put(state.prompt_prefix_key, None)
         return status, reason
 
     def _clear_termination_intent(self, state: _TrajectoryState) -> None:
