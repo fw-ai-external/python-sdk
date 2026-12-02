@@ -3617,10 +3617,11 @@ class TITOTrajectoryEngine:
         )
 
     async def finish(self) -> TITOTrajectoryArtifact:
-        await self._core._wait_for_transport(self.trajectory_id)
-        result = await self._core.finish_async(self.trajectory_id)
-        self._terminal = True
-        return result
+        try:
+            await self._core._wait_for_transport(self.trajectory_id)
+            return await self._core.finish_async(self.trajectory_id)
+        finally:
+            self._terminal = self._core._state is None
 
     async def abandon(self, reason: str = "caller_abandoned") -> TITOTrajectoryArtifact | None:
         if not self._terminal:

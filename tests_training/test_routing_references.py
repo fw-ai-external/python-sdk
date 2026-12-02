@@ -86,7 +86,7 @@ def test_parquet_full_and_partial_echo_alignment(echo_last):
         "routing_matrix_format": "parquet_v1",
     }
     result = sampler._parse_completions_result(
-        {"choices": [choice]}, prompt, None, True, True, echo_last is None, True, echo_last=echo_last
+        {"choices": [choice]}, prompt, None, True, True, echo_last is None, echo_last=echo_last
     )[0]
     drop = int(echo_count == 5)
     assert result.full_tokens == prompt + [21, 22]
@@ -94,7 +94,7 @@ def test_parquet_full_and_partial_echo_alignment(echo_last):
     assert expand(result.routing_matrices) == list(range(100 + drop, 100 + len(ids)))
     choice["r3_store_id"] = "other"
     with pytest.raises(ValueError, match="trainer's shared storage domain"):
-        sampler._parse_completions_result({"choices": [choice]}, prompt, None, True, True, True, True)
+        sampler._parse_completions_result({"choices": [choice]}, prompt, None, True, True, True)
 
 
 @pytest.mark.parametrize("fault", ["all_gaps", "partial_gap", "wrong_length"])
@@ -117,7 +117,7 @@ def test_parquet_routing_requires_stored_rows_for_every_generated_token(fault):
                     "routing_references": payload,
                     "r3_store_id": "test",
                 }]},
-                [1], None, False, True, False, True,
+                [1], None, False, True, False,
             )
     finally:
         sampler.close()
@@ -150,7 +150,6 @@ def test_parquet_top_sampling_references_are_completion_only(echo_last, echoed_r
             True,
             False,
             echo_last is None,
-            True,
             echo_last=echo_last,
             top_sampling_requested=requested and column == "top_sampling",
             sampling_mask_requested=requested and column == "sampling_mask",
@@ -252,7 +251,6 @@ def test_sampling_parser_accepts_independent_mask_head_files():
         True,
         False,
         False,
-        True,
         top_sampling_requested=True,
         sampling_mask_requested=True,
     )[0]

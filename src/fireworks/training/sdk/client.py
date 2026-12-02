@@ -4857,13 +4857,19 @@ class FiretitanServiceClient(ServiceClient):
     ):
         if type(backend_managed_concurrency) is not bool:
             raise TypeError("backend_managed_concurrency must be a bool")
-        if backend_managed_concurrency and kwargs.get("concurrency_controller") is not None:
+        tokenizer = kwargs.pop("tokenizer", None)
+        concurrency_controller = kwargs.pop("concurrency_controller", None)
+        if backend_managed_concurrency and concurrency_controller is not None:
             raise ValueError("backend_managed_concurrency cannot be combined with a client concurrency limit")
         sampler = self._create_sampling_client(*args, **kwargs)
         # A reused deployment backend must not change an earlier handle's protocol.
         sampler.deployment_sampler = sampler.deployment_sampler._copy_for_r3_binding(
             backend_managed_concurrency=backend_managed_concurrency,
         )
+        if tokenizer is not None:
+            sampler.deployment_sampler.tokenizer = tokenizer
+        if concurrency_controller is not None:
+            sampler.deployment_sampler.concurrency_controller = concurrency_controller
         sampler.deployment_sampler._r3_binding_required = False
         if training_client is None and self._samples_remote_target(sampler.deployment_sampler.model):
             # Another session's or a standalone sampler's rollouts are not this
@@ -4891,24 +4897,11 @@ class FiretitanServiceClient(ServiceClient):
         base_model=None,
         retry_config=None,
         deployment_sampler: DeploymentSampler | None = None,
-        *,
-        tokenizer: Any | None = None,
-        concurrency_controller: SamplingConcurrencyController | None = None,
     ) -> FiretitanSamplingClient:
-        """Create a Tinker-shaped sampler backed by a configured deployment.
-
-        ``tokenizer`` (for client-side ``/v1/completions`` tokenization) and
-        ``concurrency_controller`` are applied to the underlying
-        ``DeploymentSampler`` at creation, so callers don't mutate it after the
-        fact.
-        """
+        """Create a Tinker-shaped sampler backed by a configured deployment."""
         if retry_config is not None:
             logger.warning("retry_config is currently ignored by FiretitanSamplingClient")
         if deployment_sampler is not None:
-            if tokenizer is not None:
-                deployment_sampler.tokenizer = tokenizer
-            if concurrency_controller is not None:
-                deployment_sampler.concurrency_controller = concurrency_controller
             return FiretitanSamplingClient(deployment_sampler)
 
         managed_config = self._managed_config
@@ -4941,12 +4934,10 @@ class FiretitanServiceClient(ServiceClient):
                     inference_url=serverless_base_url,
                     model=serverless_model,
                     api_key=self._require_fireworks_api_key("serverless sampling"),
-                    tokenizer=tokenizer,
-                    concurrency_controller=concurrency_controller,
                     additional_headers=additional_headers,
                 )
             self.hotload_sampler_snapshot(model_path)
-            return self._require_sampler_backend().get_sampling_client(tokenizer, concurrency_controller)
+            return self._require_sampler_backend().get_sampling_client()
 
         # Base-only sampling on a serverless session (no model_path).
         if (
@@ -4984,18 +4975,16 @@ class FiretitanServiceClient(ServiceClient):
                 inference_url=serverless_base_url,
                 model=serverless_model,
                 api_key=self._require_fireworks_api_key("serverless sampling"),
-                tokenizer=tokenizer,
-                concurrency_controller=concurrency_controller,
                 additional_headers=additional_headers,
             )
 
         if self._sampler_backend is not None:
-            return self._sampler_backend.get_sampling_client(tokenizer, concurrency_controller)
+            return self._sampler_backend.get_sampling_client()
 
         if managed_config is not None:
             handle = self._ensure_managed_handle()
             if handle.sampler_backend is not None:
-                return handle.sampler_backend.get_sampling_client(tokenizer, concurrency_controller)
+                return handle.sampler_backend.get_sampling_client()
 
         raise NotImplementedError(
             "create_sampling_client requires a serverless training session, "

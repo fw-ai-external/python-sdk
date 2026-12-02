@@ -1430,7 +1430,6 @@ class DeploymentSampler(_RestClient):
         backoff = self._RETRY_BASE_BACKOFF_S
         diagnostic_context = kwargs.pop("timeout_diagnostic_context", None)
         sampling_context = kwargs.pop("sampling_context", None)
-        raw_logprobs_match_sampling = self._raw_logprobs_match_sampling_params(temperature, kwargs)
         kwargs.setdefault("raw_output", False)
         kwargs["return_token_ids"] = True
         # One stable id for this logical request, constant across every retry and
@@ -1554,7 +1553,8 @@ class DeploymentSampler(_RestClient):
                         user_requested_logprobs,
                         routing_requested,
                         echo_mode,
-                        raw_logprobs_match_sampling,
+                        temperature=temperature,
+                        request_options=kwargs,
                         echo_last=kwargs.get("echo_last"),
                         top_sampling_requested=bool(kwargs.get("top_sampling_logprobs")),
                         sampling_mask_requested=bool(kwargs.get("sampling_mask")),
@@ -1686,15 +1686,39 @@ class DeploymentSampler(_RestClient):
         raise AssertionError("unreachable: retry loop exited without return/raise")
 
     @staticmethod
-    def _raw_logprobs_match_sampling_params(temperature: float, kwargs: dict[str, Any]) -> bool:
-        """Return True when raw logprobs are equivalent to sampling logprobs."""
-        try:
-            temp = float(temperature)
-            top_p = float(kwargs.get("top_p", 1.0))
-            top_k = int(kwargs.get("top_k", 0))
-        except (TypeError, ValueError):
+    def _raw_logprobs_match_sampling_params(temperature: float, kwargs: Mapping[str, Any]) -> bool:
+        """Check whether the request permits the legacy raw-logprob fallback."""
+        neutral_values = (
+            ("top_p", 1.0),
+            ("top_k", 0),
+            ("min_p", 0.0),
+            ("typical_p", 1.0),
+            ("frequency_penalty", 0.0),
+            ("presence_penalty", 0.0),
+            ("repetition_penalty", 1.0),
+            ("cycle_multiplier", 0.0),
+            ("min_tokens", 0),
+            ("ignore_eos", False),
+            ("watermark", False),
+        )
+        if temperature != 1.0 or any(kwargs.get(key, default) != default for key, default in neutral_values):
             return False
-        return temp == 1.0 and top_p == 1.0 and top_k == 0
+        if any(
+            kwargs.get(key) is not None
+            for key in (
+                "dynamic_temperature",
+                "mirostat_target",
+                "fw_grammar",
+                "grammar",
+                "guided_decoding",
+                "forced_generation",
+                "acceptance_probs_override",
+                "cactus_delta",
+            )
+        ):
+            return False
+        response_format = kwargs.get("response_format")
+        return not kwargs.get("logit_bias") and response_format in (None, {"type": "text"})
 
     def _warn_missing_sampling_logprob_fallback(self) -> None:
         if self._warned_missing_sampling_logprob_fallback:
@@ -1702,12 +1726,9 @@ class DeploymentSampler(_RestClient):
         self._warned_missing_sampling_logprob_fallback = True
         logger.warning(
             "Deployment response omitted logprobs.content[].sampling_logprob; "
-            "falling back to raw logprob because the request uses full-distribution "
-            "sampling (temperature=1, top_p=1, top_k=0). This is a backward-"
-            "compatibility fallback only: if temperature, top_p, or top_k change "
-            "the sampling distribution, raw and sampling logprobs can diverge and "
-            "cause train/inference logprob drift. Upgrade serving to emit "
-            "sampling_logprob for those requests."
+            "using raw logprob for a request with neutral sampling options "
+            "(temperature=1, top_p=1, top_k=0). Requests with sampling "
+            "filters, penalties, or constraints require serving to emit sampling_logprob."
         )
 
     def _parse_completions_result(
@@ -1718,7 +1739,9 @@ class DeploymentSampler(_RestClient):
         user_requested_logprobs: bool,
         routing_requested: bool,
         echo_mode: bool,
-        raw_logprobs_match_sampling: bool,
+        *,
+        temperature: float = 1.0,
+        request_options: Mapping[str, Any] | None = None,
         echo_last: int | None = None,
         top_sampling_requested: bool = False,
         sampling_mask_requested: bool = False,
@@ -1753,12 +1776,11 @@ class DeploymentSampler(_RestClient):
                 sampling_logprobs is not None
                 and all(value is None for value in sampling_logprobs)
                 and raw_logprobs is not None
-                and raw_logprobs_match_sampling
+                and request_options is not None
+                and self._raw_logprobs_match_sampling_params(temperature, request_options)
             ):
                 # Backward compatibility for legacy completions routes that
-                # expose only raw logprob. Under full-distribution sampling
-                # (temperature=1, top_p=1, top_k=0), raw and sampling logprobs
-                # are the same behavior-policy values.
+                # expose only raw logprob for full-distribution sampling.
                 self._warn_missing_sampling_logprob_fallback()
                 sampling_logprobs = list(raw_logprobs)
             routing_matrices = None

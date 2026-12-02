@@ -53,13 +53,6 @@ _RUNTIME_MODULES = (
     "sampling.py",
     "sampling_observability.py",
     "tito_debug.py",
-    "tito/__init__.py",
-    "tito/_artifact.py",
-    "tito/_engine.py",
-    "tito/_failure_trace.py",
-    "tito/_native_runtime.py",
-    "tito/_sidecar.py",
-    "tito/_types.py",
 )
 
 
@@ -151,7 +144,10 @@ class TITOSidecar:
             "fireworks/__init__.py": package_root,
             "fireworks/training/__init__.py": package_root,
         }
-        for source in (*(sdk_root / name for name in _RUNTIME_MODULES), native_source):
+        sources = [sdk_root / name for name in _RUNTIME_MODULES]
+        sources.extend(sorted(tito_root.glob("*.py")))
+        sources.append(native_source)
+        for source in sources:
             relative = source.relative_to(sdk_root).as_posix()
             if source.is_symlink() or not source.is_file():
                 raise ValueError(f"TITO runtime requires a regular file: {relative}")
@@ -205,6 +201,22 @@ class TITOSidecar:
             **({"on_chat_outcome": on_chat_outcome} if on_chat_outcome is not None else {}),
         )
 
+    def _new_trajectory_core(self) -> _TrajectoryCore:
+        return _TrajectoryCore(
+            self._sampler,
+            self._renderer,
+            max_context_tokens=self._max_context_tokens,
+            max_output_tokens=self._max_output_tokens,
+            call_classifier=self._call_classifier,
+            sampling_defaults=self._sampling_defaults,
+            backend_headers_snapshot=self._backend_headers_snapshot,
+            observer=self._observer,
+            failure_recorder=self._failure_recorder,
+            default_drift_policy=self._default_drift_policy,
+            prompt_mode=self._prompt_mode,
+            max_policy_calls=self._max_policy_calls,
+        )
+
     def create_trajectory(
         self,
         *,
@@ -222,20 +234,7 @@ class TITOSidecar:
             or trajectory_id in self._pending_trajectory_ids
         ):
             raise ValueError(f"duplicate trajectory_id: {trajectory_id}")
-        core = _TrajectoryCore(
-            self._sampler,
-            self._renderer,
-            max_context_tokens=self._max_context_tokens,
-            max_output_tokens=self._max_output_tokens,
-            call_classifier=self._call_classifier,
-            sampling_defaults=self._sampling_defaults,
-            backend_headers_snapshot=self._backend_headers_snapshot,
-            observer=self._observer,
-            failure_recorder=self._failure_recorder,
-            default_drift_policy=self._default_drift_policy,
-            prompt_mode=self._prompt_mode,
-            max_policy_calls=self._max_policy_calls,
-        )
+        core = self._new_trajectory_core()
         trajectory_id = core.create_trajectory(
             trajectory_id=trajectory_id,
             serving_affinity_key=serving_affinity_key,
@@ -264,31 +263,17 @@ class TITOSidecar:
             or trajectory_id in self._pending_trajectory_ids
         ):
             raise ValueError(f"duplicate trajectory_id: {trajectory_id}")
-        requested_trajectory_id = trajectory_id
-        self._pending_trajectory_ids.add(requested_trajectory_id)
-        core = _TrajectoryCore(
-            self._sampler,
-            self._renderer,
-            max_context_tokens=self._max_context_tokens,
-            max_output_tokens=self._max_output_tokens,
-            call_classifier=self._call_classifier,
-            sampling_defaults=self._sampling_defaults,
-            backend_headers_snapshot=self._backend_headers_snapshot,
-            observer=self._observer,
-            failure_recorder=self._failure_recorder,
-            default_drift_policy=self._default_drift_policy,
-            prompt_mode=self._prompt_mode,
-            max_policy_calls=self._max_policy_calls,
-        )
+        self._pending_trajectory_ids.add(trajectory_id)
         try:
-            trajectory_id = await core.create_trajectory_async(
-                trajectory_id=requested_trajectory_id,
+            core = self._new_trajectory_core()
+            await core.create_trajectory_async(
+                trajectory_id=trajectory_id,
                 serving_affinity_key=serving_affinity_key,
                 metadata=metadata,
                 drift_policy=drift_policy,
             )
         finally:
-            self._pending_trajectory_ids.discard(requested_trajectory_id)
+            self._pending_trajectory_ids.discard(trajectory_id)
         engine = TITOTrajectoryEngine(core, trajectory_id)
         self._engines[trajectory_id] = engine
         return self._trajectory_endpoint(trajectory_id)
@@ -320,9 +305,11 @@ class TITOSidecar:
 
     async def finish_trajectory(self, trajectory_id: str) -> TITOTrajectoryArtifact:
         engine = self._engine_for(trajectory_id)
-        artifact = await engine.finish()
-        self._retire_engine(trajectory_id, engine)
-        return artifact
+        try:
+            return await engine.finish()
+        finally:
+            if engine.is_terminal:
+                self._retire_engine(trajectory_id, engine)
 
     async def abandon_trajectory(self, trajectory_id: str, reason: str = "caller_abandoned") -> TITOTrajectoryArtifact:
         engine = self._engine_for(trajectory_id)
