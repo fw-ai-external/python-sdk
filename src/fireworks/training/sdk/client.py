@@ -54,6 +54,7 @@ from fireworks.training.sdk.tokenizer_identity import (
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
+from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
 from fireworks.training.sdk._comms import Comms, comms_context
 from fireworks.training.sdk.routing import RoutingReferences, RoutingMatrixFormat
 from fireworks.training.sdk.decision import SamplerCheckpointMetadata
@@ -67,6 +68,7 @@ from fireworks.training.sdk.deployment import (
     DeploymentManager,
     DeploymentSampler,
 )
+from fireworks.training.sdk._wire.codec import V2UnsupportedError
 from fireworks.training.sdk.concurrency import FixedConcurrencyController, SamplingConcurrencyController
 from fireworks.training.sdk._rest_client import _RestClient
 from fireworks.training.sdk._core._client import resolve_training_base_url
@@ -80,6 +82,7 @@ from fireworks.training.sdk._snapshot_chain import (
     normalize_checkpoint_type,
     resolve_next_checkpoint_type,
 )
+from fireworks.training.sdk._wire.negotiation import model_wire_state
 from fireworks.training.sdk._core.lib.telemetry import Telemetry
 from fireworks.training.sdk.sampling_observability import clean_context
 from fireworks.training.sdk._core.lib._pydantic_conv import to_pydantic_input
@@ -105,6 +108,8 @@ class LoadAdapterResponse(BaseModel):
 
     model_id: str
     adapter_path: Optional[str] = None
+    adapter_ref: Optional[str] = None
+    lora_rank: Optional[int] = None
     type: Literal["load_adapter"] = "load_adapter"
 
     model_config = {"protected_namespaces": ()}
@@ -934,6 +939,12 @@ class _ImmediateAPIFuture(APIFuture[T]):
         return self.result_async().__await__()
 
 
+_EMBEDDING_OUTPUTS_UNSUPPORTED = (
+    "Embedding, projection and contrastive outputs are not supported by this trainer; "
+    "it returns logprobs only (forward, forward_backward, forward_backward_custom with output='logprobs')"
+)
+
+
 def _reject_checkpoint_ttl(ttl_seconds: int | None) -> None:
     if ttl_seconds is not None:
         raise NotImplementedError(
@@ -1090,18 +1101,35 @@ def _create_base_only_training_client(
     session_id = holder.get_session_id()
     model_seq_id = holder.get_training_client_id()
 
+    wire_state = model_wire_state(holder)
+
     async def _create():
         start = time.time()
-        with holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-            future = await client.models.create(
-                request=_BaseOnlyCreateModelRequest(
-                    session_id=session_id,
-                    model_seq_id=model_seq_id,
-                    base_model=base_model,
-                    base_only=True,
-                    user_metadata=user_metadata,
-                ),
+
+        async def v1():
+            with holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                return await client.models.create(
+                    request=_BaseOnlyCreateModelRequest(
+                        session_id=session_id,
+                        model_seq_id=model_seq_id,
+                        base_model=base_model,
+                        base_only=True,
+                        user_metadata=user_metadata,
+                    ),
+                )
+
+        async def v2():
+            request = wire_codec.encode_create_model(
+                model_seq_id=model_seq_id,
+                base_model=base_model,
+                user_metadata=user_metadata,
+                lora_config=None,
+                base_only=True,
             )
+            with holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                return await wire.submit(client, "create_model", request, session_id=session_id)
+
+        future = await wire_state.negotiate(v1, v2)
         return await _APIFuture(
             _CreateModelResponse,
             holder,
@@ -1116,7 +1144,7 @@ def _create_base_only_training_client(
     logger.info("Created base-only model %s (reference)", model_id)
     # Base-only reference models are not run-scoped (model_id is a base id), so
     # they have no run_name; the owning session lives on the service client.
-    return FiretitanTrainingClient(
+    training_client = FiretitanTrainingClient(
         holder=holder,
         model_seq_id=model_seq_id,
         model_id=model_id,
@@ -1133,6 +1161,8 @@ def _create_base_only_training_client(
         supports_policy_importance_sampling=getattr(response, "supports_policy_importance_sampling", None),
         supports_policy_diagnostics=getattr(response, "supports_policy_diagnostics", None),
     )
+    training_client._wire_state = wire_state
+    return training_client
 
 
 def _fireworks_api_key(api_key: str | None) -> str | None:
@@ -1634,8 +1664,12 @@ class FiretitanTrainingClient(TrainingClient):
                     return_exceptions=True,
                 )
             start = time.time()
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                future = await client.models.unload(request=types.UnloadModelRequest(model_id=model_id))
+
+            async def v1():
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await client.models.unload(request=types.UnloadModelRequest(model_id=model_id))
+
+            future = await self._submit_on_wire(v1, "unload_model", wire_pb.UnloadModelRequest)
             return await _APIFuture(
                 types.UnloadModelResponse,
                 self.holder,
@@ -2001,18 +2035,41 @@ class FiretitanTrainingClient(TrainingClient):
         loss_fn: types.LossFnType,
         loss_fn_config: dict[str, float | str | bool] | None,
     ):
-        request = types.ForwardRequest(
-            forward_input=types.ForwardBackwardInput(
-                data=data,
-                loss_fn=loss_fn,
-                loss_fn_config=loss_fn_config,
+        async def v1():
+            request = types.ForwardRequest(
+                forward_input=types.ForwardBackwardInput(
+                    data=data,
+                    loss_fn=loss_fn,
+                    loss_fn_config=loss_fn_config,
+                ),
+                model_id=self._guaranteed_model_id(),
+                seq_id=request_id + 1,
+            )
+            with comms_context(self.comms), self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                kwargs = {"extra_body": self._comms_request_body()} if self.comms == "v2" else {}
+                return await client.training.forward(request=request, **kwargs)
+
+        return await self._submit_on_wire(
+            v1,
+            "forward",
+            lambda: wire_codec.encode_training_request(
+                seq_id=request_id + 1, data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config
             ),
-            model_id=self._guaranteed_model_id(),
-            seq_id=request_id + 1,
         )
-        with comms_context(self.comms), self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-            kwargs = {"extra_body": self._comms_request_body()} if self.comms == "v2" else {}
-            return await client.training.forward(request=request, **kwargs)
+
+    def _check_wire_inputs(
+        self,
+        data: list[types.Datum],
+        loss_fn: str,
+        loss_fn_config: Mapping[str, Any] | None,
+    ) -> None:
+        """Reject inputs the trainer's wire cannot carry. Call before reserving a sequence ID: a reserved
+        ID that is never sent fails every later call on this model. ``loss_fn`` is not checked here (the
+        trainer knows which losses it serves); callers that reserve their own IDs pass it all the same."""
+        if self.wire == "v2":
+            wire_codec.check_training_data(data)
+            wire_codec.check_loss_fn_config(loss_fn_config)
+        wire_codec.check_finite_inputs(data)
 
     @_admit_call
     def forward(
@@ -2039,6 +2096,7 @@ class FiretitanTrainingClient(TrainingClient):
             )
 
         self._validate_replay_references(data)
+        self._check_wire_inputs(data, loss_fn, loss_fn_config)
 
         requests = self._chunked_requests(data)
 
@@ -2064,18 +2122,27 @@ class FiretitanTrainingClient(TrainingClient):
         loss_fn: types.LossFnType,
         loss_fn_config: dict[str, float | str | bool] | None,
     ) -> Any:
-        request = types.ForwardBackwardRequest(
-            forward_backward_input=types.ForwardBackwardInput(
-                data=data,
-                loss_fn=loss_fn,
-                loss_fn_config=loss_fn_config,
+        async def v1():
+            request = types.ForwardBackwardRequest(
+                forward_backward_input=types.ForwardBackwardInput(
+                    data=data,
+                    loss_fn=loss_fn,
+                    loss_fn_config=loss_fn_config,
+                ),
+                model_id=self._guaranteed_model_id(),
+                seq_id=request_id + 1,
+            )
+            with comms_context(self.comms), self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                kwargs = {"extra_body": self._comms_request_body()} if self.comms == "v2" else {}
+                return await client.training.forward_backward(request=request, **kwargs)
+
+        return await self._submit_on_wire(
+            v1,
+            "forward_backward",
+            lambda: wire_codec.encode_training_request(
+                seq_id=request_id + 1, data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config
             ),
-            model_id=self._guaranteed_model_id(),
-            seq_id=request_id + 1,
         )
-        with comms_context(self.comms), self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-            kwargs = {"extra_body": self._comms_request_body()} if self.comms == "v2" else {}
-            return await client.training.forward_backward(request=request, **kwargs)
 
     @_admit_call
     def optim_step(
@@ -2124,23 +2191,36 @@ class FiretitanTrainingClient(TrainingClient):
         grad_norm_metrics_value = _grad_norm_metrics_mode_value(emit_grad_norm_metrics)
         if grad_norm_metrics_value is not None:
             adam_params = adam_params.model_copy(update={"emit_grad_norm_metrics": grad_norm_metrics_value})
+        # Before reserving: a NaN or infinity never reaches the trainer on either wire.
+        wire_codec.check_finite_adam_params(adam_params)
         request_id = self._get_request_id()
 
         async def _optim_step_async():
             start = time.time()
 
             async def _send():
-                request = types.OptimStepRequest(
-                    adam_params=adam_params if isinstance(adam_params, types.AdamParams) else None,
-                    optimizer_params=adam_params if isinstance(adam_params, types.DimuonParams) else None,
-                    model_id=self._guaranteed_model_id(),
-                    seq_id=request_id + 1,
-                )
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.training.optim_step(
-                        request=request,
-                        extra_body=extra_body,
+                async def v1():
+                    request = types.OptimStepRequest(
+                        adam_params=adam_params if isinstance(adam_params, types.AdamParams) else None,
+                        optimizer_params=adam_params if isinstance(adam_params, types.DimuonParams) else None,
+                        model_id=self._guaranteed_model_id(),
+                        seq_id=request_id + 1,
                     )
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.training.optim_step(
+                            request=request,
+                            extra_body=extra_body,
+                        )
+
+                return await self._submit_on_wire(
+                    v1,
+                    "optim_step",
+                    lambda: wire_codec.encode_optim_step(
+                        seq_id=request_id + 1,
+                        optim_params=adam_params,
+                        grad_accumulation_normalization=normalization_value,
+                    ),
+                )
 
             async with self._take_turn(request_id):
                 future = await self.holder.execute_with_retries(_send)
@@ -2189,6 +2269,7 @@ class FiretitanTrainingClient(TrainingClient):
                 "Use the JSON forward_backward path."
             )
         self._validate_replay_references(data)
+        self._check_wire_inputs(data, loss_fn, loss_fn_config)
         if self._can_run_firetitan_chunked_requests():
             requests = self._chunked_requests(data)
 
@@ -2233,16 +2314,20 @@ class FiretitanTrainingClient(TrainingClient):
             model_id=self._guaranteed_model_id(),
             seq_id=request_id + 1,
         )
-        with comms_context(self.comms):
-            # Normalize the request before merging endpoint-specific JSON fields.
-            fwd_input_dict = _serialize_input_for_extra_body(fwd_input)
-            fwd_input_dict["loss_fn_config"] = {"output": output, "pooling": pooling}
-            extra_body = {**self._comms_request_body(), "forward_input": fwd_input_dict}
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                return await client.training.forward(
-                    request=request,
-                    extra_body=extra_body,
-                )
+
+        async def v1():
+            with comms_context(self.comms):
+                # Normalize the request before merging endpoint-specific JSON fields.
+                fwd_input_dict = _serialize_input_for_extra_body(fwd_input)
+                fwd_input_dict["loss_fn_config"] = {"output": output, "pooling": pooling}
+                extra_body = {**self._comms_request_body(), "forward_input": fwd_input_dict}
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await client.training.forward(
+                        request=request,
+                        extra_body=extra_body,
+                    )
+
+        return await self._trainer_wire().call_v1_only(v1, _EMBEDDING_OUTPUTS_UNSUPPORTED)
 
     async def _send_single_forward_backward_embedding_request(
         self,
@@ -2261,16 +2346,25 @@ class FiretitanTrainingClient(TrainingClient):
             model_id=self._guaranteed_model_id(),
             seq_id=request_id + 1,
         )
-        with comms_context(self.comms):
-            # Normalize the request before merging endpoint-specific JSON fields.
-            fb_input_dict = _serialize_input_for_extra_body(fb_input)
-            fb_input_dict["loss_fn_config"] = {"output": output, "pooling": pooling}
-            extra_body = {**self._comms_request_body(), "forward_backward_input": fb_input_dict}
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                return await client.training.forward_backward(
-                    request=request,
-                    extra_body=extra_body,
-                )
+
+        async def v1():
+            with comms_context(self.comms):
+                # Normalize the request before merging endpoint-specific JSON fields.
+                fb_input_dict = _serialize_input_for_extra_body(fb_input)
+                fb_input_dict["loss_fn_config"] = {"output": output, "pooling": pooling}
+                extra_body = {**self._comms_request_body(), "forward_backward_input": fb_input_dict}
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await client.training.forward_backward(
+                        request=request,
+                        extra_body=extra_body,
+                    )
+
+        return await self._trainer_wire().call_v1_only(v1, _EMBEDDING_OUTPUTS_UNSUPPORTED)
+
+    def _reject_embedding_outputs_on_v2(self) -> None:
+        # Before any sequence ID is reserved: a v2 trainer returns logprobs only.
+        if self.wire == "v2":
+            raise V2UnsupportedError(_EMBEDDING_OUTPUTS_UNSUPPORTED)
 
     @_admit_call
     def _build_embedding_requests(
@@ -2298,6 +2392,7 @@ class FiretitanTrainingClient(TrainingClient):
         pooling: Literal["mean", "last"],
         output: Literal["embedding", "projection", "cos_similarity_matrix"] = "embedding",
     ) -> APIFuture[types.ForwardBackwardOutput]:
+        self._reject_embedding_outputs_on_v2()
         requests = self._build_embedding_requests(data, output)
 
         async def _forward_embedding_async():
@@ -2330,6 +2425,7 @@ class FiretitanTrainingClient(TrainingClient):
         pooling: Literal["mean", "last"],
         output: Literal["embedding", "projection", "cos_similarity_matrix"] = "embedding",
     ) -> APIFuture[types.ForwardBackwardOutput]:
+        self._reject_embedding_outputs_on_v2()
         requests = self._build_embedding_requests(data, output)
 
         async def _forward_backward_embedding_async():
@@ -2677,6 +2773,7 @@ class FiretitanTrainingClient(TrainingClient):
             )
         if num_extra_negatives < 0:
             raise ValueError(f"num_extra_negatives must be >= 0, got {num_extra_negatives}")
+        self._reject_embedding_outputs_on_v2()
 
         request_id = self._get_request_id()
         loss_fn_config = {
@@ -2698,16 +2795,20 @@ class FiretitanTrainingClient(TrainingClient):
                 model_id=self._guaranteed_model_id(),
                 seq_id=request_id + 1,
             )
-            with comms_context(self.comms):
-                # Normalize the request before merging endpoint-specific JSON fields.
-                fb_input_dict = _serialize_input_for_extra_body(fb_input)
-                fb_input_dict["loss_fn_config"] = loss_fn_config
-                extra_body = {**self._comms_request_body(), "forward_backward_input": fb_input_dict}
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.training.forward_backward(
-                        request=request,
-                        extra_body=extra_body,
-                    )
+
+            async def v1():
+                with comms_context(self.comms):
+                    # Normalize the request before merging endpoint-specific JSON fields.
+                    fb_input_dict = _serialize_input_for_extra_body(fb_input)
+                    fb_input_dict["loss_fn_config"] = loss_fn_config
+                    extra_body = {**self._comms_request_body(), "forward_backward_input": fb_input_dict}
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.training.forward_backward(
+                            request=request,
+                            extra_body=extra_body,
+                        )
+
+            return await self._trainer_wire().call_v1_only(v1, _EMBEDDING_OUTPUTS_UNSUPPORTED)
 
         start = time.time()
         async with self._take_turn(request_id):
@@ -2754,12 +2855,20 @@ class FiretitanTrainingClient(TrainingClient):
         """
 
         async def _list():
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                resp = await client.get(
-                    "/api/v1/list_checkpoints",
-                    cast_to=dict,
-                )
-                return resp
+            async def v1():
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    resp = await client.get(
+                        "/api/v1/list_checkpoints",
+                        cast_to=dict,
+                    )
+                    return resp
+
+            async def v2():
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    response, _ = await wire.call(client, "list_checkpoints", None, wire_pb.CheckpointList)
+                return {"checkpoints": wire_codec.decode_checkpoint_list(response)}
+
+            return await self._trainer_wire().call(v1, v2)
 
         future = self._submit_operation(_list())
         try:
@@ -2843,8 +2952,17 @@ class FiretitanTrainingClient(TrainingClient):
                     start = time.time()
 
                     async def _send():
-                        with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                            return await client.post("/api/v1/weight_sync", body=body, cast_to=types.UntypedAPIFuture)
+                        async def v1():
+                            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                                return await client.post(
+                                    "/api/v1/weight_sync", body=body, cast_to=types.UntypedAPIFuture
+                                )
+
+                        return await self._submit_on_wire(
+                            v1,
+                            "weight_sync",
+                            lambda: wire_codec.encode_weight_sync(seq_id=request_id + 1, publication=body),
+                        )
 
                     try:
                         future = await self.holder.execute_with_retries(_send)
@@ -2997,8 +3115,22 @@ class FiretitanTrainingClient(TrainingClient):
         start = time.time()
 
         async def _send():
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                return await client.weights.save_for_sampler(request=request, extra_body=extra_body)
+            async def v1():
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await client.weights.save_for_sampler(request=request, extra_body=extra_body)
+
+            def encode() -> Any:
+                return wire_codec.encode_save_weights_for_sampler(
+                    seq_id=request_id + 1,
+                    path=actual_name,
+                    ttl_seconds=ttl_seconds,
+                    checkpoint_type=resolved_checkpoint_type,
+                    export_precision=resolved_export_precision,
+                    export_rounding=resolved_export_rounding,
+                    metadata=metadata,
+                )
+
+            return await self._submit_on_wire(v1, "save_weights_for_sampler", encode)
 
         async with self._take_turn(request_id) if take_turn else nullcontext():
             future = await self.holder.execute_with_retries(_send)
@@ -3333,12 +3465,19 @@ class FiretitanTrainingClient(TrainingClient):
             }
 
             async def _send():
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.post(
-                        "/api/v1/load_adapter",
-                        body=body,
-                        cast_to=types.UntypedAPIFuture,
-                    )
+                async def v1():
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.post(
+                            "/api/v1/load_adapter",
+                            body=body,
+                            cast_to=types.UntypedAPIFuture,
+                        )
+
+                return await self._submit_on_wire(
+                    v1,
+                    "load_adapter",
+                    lambda: wire_codec.encode_load_adapter(seq_id=request_id + 1, adapter_path=adapter_path),
+                )
 
             async with self._take_turn(request_id):
                 future = await self.holder.execute_with_retries(_send)
@@ -4405,20 +4544,39 @@ class FiretitanServiceClient(ServiceClient):
             init_method=effective_init_method,
         )
 
+        wire_state = model_wire_state(self.holder)
+
         async def _create():
             start = time.time()
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                future = await client.models.create(
-                    request=types.CreateModelRequest(
-                        session_id=session_id,
-                        model_seq_id=model_seq_id,
-                        base_model=base_model,
-                        lora_config=lora_config,
-                        projection_head_dim=projection_head_dim,
-                        user_metadata=self._user_metadata(user_metadata),
-                        **({"optimizer_config": optimizer} if optimizer is not None else {}),
-                    ),
+
+            async def v1():
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await client.models.create(
+                        request=types.CreateModelRequest(
+                            session_id=session_id,
+                            model_seq_id=model_seq_id,
+                            base_model=base_model,
+                            lora_config=lora_config,
+                            projection_head_dim=projection_head_dim,
+                            user_metadata=self._user_metadata(user_metadata),
+                            **({"optimizer_config": optimizer} if optimizer is not None else {}),
+                        ),
+                    )
+
+            async def v2():
+                if projection_head_dim is not None:
+                    raise V2UnsupportedError("projection_head_dim is not supported by this trainer")
+                request = wire_codec.encode_create_model(
+                    model_seq_id=model_seq_id,
+                    base_model=base_model,
+                    lora_config=lora_config,
+                    user_metadata=self._user_metadata(user_metadata),
+                    optimizer=optimizer,
                 )
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await wire.submit(client, "create_model", request, session_id=session_id)
+
+            future = await wire_state.negotiate(v1, v2)
             return await _APIFuture(
                 _CreateModelResponse,
                 self.holder,
@@ -4453,6 +4611,7 @@ class FiretitanServiceClient(ServiceClient):
             supports_rdma_weight_sync=response.supports_rdma_weight_sync,
             rdma_weight_sync_enabled=response.rdma_weight_sync_enabled,
         )
+        training_client._wire_state = wire_state
         self._training_clients.append(training_client)
         return training_client
 

@@ -19,9 +19,11 @@ from collections.abc import Coroutine, Generator
 import httpx
 
 from fireworks.training.sdk import types
-from fireworks.training.sdk._core._client import AsyncTrainingHTTPClient
+from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
+from fireworks.training.sdk._core._client import AsyncTrainingHTTPClient, resolve_training_base_url
 from fireworks.training.sdk._core._version import PROTOCOL_CLIENT_VERSION as sdk_version
 from fireworks.training.sdk._core._exceptions import APIStatusError, APIConnectionError
+from fireworks.training.sdk._wire.negotiation import WireState
 from fireworks.training.sdk._core.lib._jwt_auth import JwtAuthProvider
 from fireworks.training.sdk._core.lib.telemetry import Telemetry, is_user_error, init_telemetry
 from fireworks.training.sdk._core.lib.telemetry_provider import TelemetryProvider
@@ -229,6 +231,11 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
         self._sample_dispatch_throttled_semaphore: asyncio.Semaphore = asyncio.Semaphore(10)
         self._training_client_lock: threading.Lock = threading.Lock()
         self._telemetry: Telemetry | None = None
+        # One endpoint, one Training API version. A dedicated endpoint is one
+        # trainer, so its models share this choice; the serverless gateway
+        # routes each model separately, so each model negotiates its own.
+        self._serverless = _is_serverless_url(kwargs.get("base_url"))
+        self._wire_state = WireState("Training session endpoint")
 
         # Fetch server-side client config before any server contact so that
         # flags are available for subsequent setup steps.  Shadow holders
@@ -420,7 +427,22 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
             last_exception: str | None = None
             try:
                 with self.aclient(ClientConnectionPoolType.SESSION) as client:
-                    await client.service.session_heartbeat(session_id=session_id, max_retries=0, timeout=10)
+
+                    async def v1() -> Any:
+                        return await client.service.session_heartbeat(session_id=session_id, max_retries=0, timeout=10)
+
+                    async def v2() -> Any:
+                        return await wire.call(
+                            client,
+                            "session_heartbeat",
+                            wire_pb.SessionHeartbeatRequest(),
+                            wire_pb.SessionHeartbeatResponse,
+                            session_id=session_id,
+                            max_retries=0,
+                            timeout=10,
+                        )
+
+                    await self._wire_state.call(v1, v2)
                 last_heartbeat_time = time.monotonic()
             except Exception as e:
                 last_exception = f"{type(e).__name__}: {str(e)}"
@@ -486,14 +508,26 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
             tags: set[str] = set(tags_str.split(","))
         else:
             tags = set()
-        with self.aclient(ClientConnectionPoolType.SESSION) as client:
-            request = types.CreateSessionRequest(
-                tags=list(tags),
-                user_metadata=user_metadata or {},
-                sdk_version=sdk_version,
-                project_id=project_id,
+
+        async def v1() -> types.CreateSessionResponse:
+            with self.aclient(ClientConnectionPoolType.SESSION) as client:
+                request = types.CreateSessionRequest(
+                    tags=list(tags),
+                    user_metadata=user_metadata or {},
+                    sdk_version=sdk_version,
+                    project_id=project_id,
+                )
+                return await client.service.create_session(request=request)
+
+        async def v2() -> types.CreateSessionResponse:
+            request = wire_codec.encode_create_session(
+                tags=list(tags), user_metadata=user_metadata, sdk_version=sdk_version, project_id=project_id
             )
-            result = await client.service.create_session(request=request)
+            with self.aclient(ClientConnectionPoolType.SESSION) as client:
+                response, _ = await wire.call(client, "create_session", request, wire_pb.CreateSessionResponse)
+            return wire_codec.decode_create_session(response)
+
+        result = await self._wire_state.negotiate(v1, v2)
         if result.info_message:
             logger.info(result.info_message)
         if result.warning_message:
@@ -532,6 +566,20 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
                 client_config=client_config,
             )
         return self._client_pools[client_pool_type]
+
+    @property
+    def session_wire_state(self) -> WireState:
+        state = getattr(self, "_wire_state", None)
+        if state is None:
+            # Holders built without __init__ (tests, pickles) negotiate on first use.
+            state = self._wire_state = WireState("Training session endpoint")
+        return state
+
+    def model_wire_state(self) -> WireState:
+        """Wire state for a model created on this endpoint."""
+        if getattr(self, "_serverless", False):
+            return WireState("Serverless training model")
+        return self.session_wire_state
 
     def get_session_id(self) -> str:
         assert self._session_id is not None, "session_id is unavailable on a session-less client (REST-only)"
@@ -694,3 +742,8 @@ def _current_loop() -> asyncio.AbstractEventLoop | None:
         return asyncio.get_running_loop()
     except RuntimeError:
         return None
+
+
+def _is_serverless_url(base_url: Any) -> bool:
+    path = httpx.URL(str(resolve_training_base_url(base_url))).path.rstrip("/")
+    return path.endswith("/training/v1/serverless")
