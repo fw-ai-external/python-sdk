@@ -26,6 +26,7 @@ from fireworks.training.sdk._core._types import (
 from fireworks.training.sdk._core._utils import is_given, get_async_library
 from fireworks.training.sdk._core._compat import cached_property
 from fireworks.training.sdk._core._version import PROTOCOL_CLIENT_VERSION, __version__
+from fireworks.training.sdk._core._constants import ACCEPT_TRAINING_API_VALUE, ACCEPT_TRAINING_API_HEADER
 from fireworks.training.sdk._core._streaming import AsyncStream as AsyncStream
 from fireworks.training.sdk._core._exceptions import APIStatusError
 from fireworks.training.sdk._core._base_client import DEFAULT_MAX_RETRIES, AsyncAPIClient
@@ -183,6 +184,7 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
         return {
             **super().default_headers,
             "X-Stainless-Async": f"async:{get_async_library()}",
+            ACCEPT_TRAINING_API_HEADER: ACCEPT_TRAINING_API_VALUE,
             **self._custom_headers,
         }
 
@@ -235,6 +237,20 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
     # Alias for `copy` for nicer inline usage, e.g.
     # client.with_options(timeout=10).foo.create(...)
     with_options = copy
+
+    @override
+    def _make_status_error_from_response(self, response: httpx.Response) -> APIStatusError:
+        # lazy: the v2 wire module imports this client module for typing.
+        from fireworks.training.sdk._wire.transport import decode_error_response
+
+        decoded = decode_error_response(response)
+        if decoded is None:
+            return super()._make_status_error_from_response(response)
+        # A Training API v2 Error body: same exception class per status as v1.
+        err_msg, body, source = decoded
+        exc = self._make_status_error(err_msg, body=body, response=response)
+        _attach_training_error_source(exc, source)
+        return exc
 
     @override
     def _make_status_error(self, err_msg: str, *, body: object, response: httpx.Response) -> APIStatusError:

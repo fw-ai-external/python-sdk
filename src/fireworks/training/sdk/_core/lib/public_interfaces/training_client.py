@@ -6,7 +6,7 @@ import time
 import asyncio
 import logging
 import threading
-from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Literal, TypeVar, Callable, Generator
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Literal, TypeVar, Callable, Awaitable, Generator
 from functools import wraps
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -14,6 +14,9 @@ from collections.abc import Coroutine
 from concurrent.futures import Future
 
 from fireworks.training.sdk import types
+from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
+from fireworks.training.sdk._core._types import NOT_GIVEN, NotGiven
+from fireworks.training.sdk._wire.negotiation import Wire, WireState, model_wire_state
 from fireworks.training.sdk._core.lib.sync_only import sync_only
 from fireworks.training.sdk._core.lib.telemetry import Telemetry, capture_exceptions
 from fireworks.training.sdk._core.lib.retry_handler import RetryConfig
@@ -35,6 +38,7 @@ except ImportError:
 
 
 if TYPE_CHECKING:
+    from google.protobuf.message import Message
     from transformers.tokenization_utils import PreTrainedTokenizer
 
     from fireworks.training.sdk._core.lib.internal_client_holder import InternalClientHolder
@@ -262,6 +266,38 @@ class TrainingClient(TelemetryProvider):
         assert self.model_id is not None, MODEL_ID_NOT_SET_ERROR
         return self.model_id
 
+    @property
+    def wire(self) -> Wire | None:
+        """Training API version this model's trainer speaks; None before the first call."""
+        return self._trainer_wire().wire
+
+    def _trainer_wire(self) -> WireState:
+        state = self.__dict__.get("_wire_state")
+        if state is None:
+            # Factories hand each model its negotiated state. A client built
+            # directly shares a dedicated holder's state, or else starts on v1
+            # and moves to v2 when the trainer answers 426.
+            state = self._wire_state = model_wire_state(getattr(self, "holder", None))
+        return state
+
+    async def _submit_on_wire(
+        self,
+        v1: Callable[[], Awaitable[Any]],
+        operation: str,
+        encode: Callable[[], Message],
+        *,
+        max_retries: int | NotGiven = NOT_GIVEN,
+    ) -> Any:
+        """Submit a model operation on the negotiated wire; v2 sends the model ID as a header."""
+
+        async def v2() -> wire.V2Future:
+            request = encode()
+            model_id = self._guaranteed_model_id()
+            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                return await wire.submit(client, operation, request, model_id=model_id, max_retries=max_retries)
+
+        return await self._trainer_wire().call(v1, v2)
+
     def _estimate_bytes_count(self, datum: types.Datum) -> int:
         return self.holder.estimate_bytes_count_in_model_input(datum.model_input) + sum(
             len(value.data) * 10 for _, value in datum.loss_fn_inputs.items()
@@ -322,6 +358,8 @@ class TrainingClient(TelemetryProvider):
         print(f"Loss: {result.loss}")
         ```
         """
+        if self.wire == "v2":
+            wire_codec.check_training_data(data)
         requests = self._chunked_requests(data)
 
         @capture_exceptions(fatal=True)
@@ -329,15 +367,24 @@ class TrainingClient(TelemetryProvider):
             start_time = time.time()
 
             async def _send_request(request_id: int, data: List[types.Datum]):
-                request = types.ForwardRequest(
-                    forward_input=types.ForwardBackwardInput(data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config),
-                    model_id=self._guaranteed_model_id(),
-                    seq_id=request_id + 1,
-                )
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.training.forward(
-                        request=request,
+                async def v1():
+                    request = types.ForwardRequest(
+                        forward_input=types.ForwardBackwardInput(data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config),
+                        model_id=self._guaranteed_model_id(),
+                        seq_id=request_id + 1,
                     )
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.training.forward(
+                            request=request,
+                        )
+
+                return await self._submit_on_wire(
+                    v1,
+                    "forward",
+                    lambda: wire_codec.encode_training_request(
+                        seq_id=request_id + 1, data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config
+                    ),
+                )
 
             try:
                 futures = []
@@ -415,6 +462,8 @@ class TrainingClient(TelemetryProvider):
         loss_fn_config: Dict[str, float] | None,
     ) -> APIFuture[types.ForwardBackwardOutput]:
         """Submit ordered forward/backward chunks, optionally in parallel."""
+        if self.wire == "v2":
+            wire_codec.check_training_data(data)
         requests = self._chunked_requests(data)
         if not requests:
             raise ValueError("No data provided")
@@ -431,15 +480,24 @@ class TrainingClient(TelemetryProvider):
             start_time = time.time()
 
             async def _send_request(request_id: int, data: List[types.Datum]):
-                request = types.ForwardBackwardRequest(
-                    forward_backward_input=types.ForwardBackwardInput(
-                        data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config
+                async def v1():
+                    request = types.ForwardBackwardRequest(
+                        forward_backward_input=types.ForwardBackwardInput(
+                            data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config
+                        ),
+                        model_id=self._guaranteed_model_id(),
+                        seq_id=request_id + 1,
+                    )
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.training.forward_backward(request=request)
+
+                return await self._submit_on_wire(
+                    v1,
+                    "forward_backward",
+                    lambda: wire_codec.encode_training_request(
+                        seq_id=request_id + 1, data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config
                     ),
-                    model_id=self._guaranteed_model_id(),
-                    seq_id=request_id + 1,
                 )
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.training.forward_backward(request=request)
 
             async def _submit_chunk(request_id: int, data: List[types.Datum]) -> APIFuture[types.ForwardBackwardOutput]:
                 try:
@@ -696,16 +754,23 @@ class TrainingClient(TelemetryProvider):
             start_time = time.time()
 
             async def _send_request():
-                request = types.OptimStepRequest(
-                    adam_params=params if isinstance(params, types.AdamParams) else None,
-                    optimizer_params=params if isinstance(params, types.DimuonParams) else None,
-                    model_id=self._guaranteed_model_id(),
-                    seq_id=request_id + 1,
-                )
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.training.optim_step(
-                        request=request,
+                async def v1():
+                    request = types.OptimStepRequest(
+                        adam_params=params if isinstance(params, types.AdamParams) else None,
+                        optimizer_params=params if isinstance(params, types.DimuonParams) else None,
+                        model_id=self._guaranteed_model_id(),
+                        seq_id=request_id + 1,
                     )
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.training.optim_step(
+                            request=request,
+                        )
+
+                return await self._submit_on_wire(
+                    v1,
+                    "optim_step",
+                    lambda: wire_codec.encode_optim_step(seq_id=request_id + 1, optim_params=params),
+                )
 
             async with self._take_turn(request_id):
                 untyped_future = await self.holder.execute_with_retries(_send_request)
@@ -755,18 +820,26 @@ class TrainingClient(TelemetryProvider):
             start_time = time.time()
 
             async def _send_request():
-                request = types.SaveWeightsRequest(
-                    model_id=self._guaranteed_model_id(),
-                    path=name,
-                    seq_id=request_id + 1,
-                    ttl_seconds=ttl_seconds,
-                    overwrite=overwrite,
-                )
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.weights.save(
-                        request=request,
-                        max_retries=0,
+                async def v1():
+                    request = types.SaveWeightsRequest(
+                        model_id=self._guaranteed_model_id(),
+                        path=name,
+                        seq_id=request_id + 1,
+                        ttl_seconds=ttl_seconds,
+                        overwrite=overwrite,
                     )
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.weights.save(
+                            request=request,
+                            max_retries=0,
+                        )
+
+                def encode() -> Message:
+                    # A v1 trainer drops overwrite (its request model ignores unknown
+                    # fields), so v2, which has no such field, does not send it either.
+                    return wire_codec.encode_save_weights(seq_id=request_id + 1, path=name, ttl_seconds=ttl_seconds)
+
+                return await self._submit_on_wire(v1, "save_weights", encode, max_retries=0)
 
             async with self._take_turn(request_id):
                 future = await self.holder.execute_with_retries(_send_request)
@@ -799,17 +872,25 @@ class TrainingClient(TelemetryProvider):
             start_time = time.time()
 
             async def _send_request():
-                request = types.LoadWeightsRequest(
-                    model_id=self._guaranteed_model_id(),
-                    path=path,
-                    seq_id=request_id + 1,
-                    optimizer=optimizer,
-                    weights_access_token=weights_access_token,
-                )
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.weights.load(
-                        request=request,
+                async def v1():
+                    request = types.LoadWeightsRequest(
+                        model_id=self._guaranteed_model_id(),
+                        path=path,
+                        seq_id=request_id + 1,
+                        optimizer=optimizer,
+                        weights_access_token=weights_access_token,
                     )
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.weights.load(
+                            request=request,
+                        )
+
+                def encode() -> Message:
+                    # A v1 trainer drops weights_access_token (its request model ignores
+                    # unknown fields), so v2, which has no such field, does not send it either.
+                    return wire_codec.encode_load_weights(seq_id=request_id + 1, path=path, optimizer=optimizer)
+
+                return await self._submit_on_wire(v1, "load_weights", encode)
 
             async with self._take_turn(request_id):
                 future = await self.holder.execute_with_retries(_send_request)
@@ -892,17 +973,27 @@ class TrainingClient(TelemetryProvider):
             start_time = time.time()
 
             async def _send_request():
-                request = types.SaveWeightsForSamplerRequest(
-                    model_id=self._guaranteed_model_id(),
-                    path=name,
-                    seq_id=request_id + 1,
-                    ttl_seconds=ttl_seconds,
-                )
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.weights.save_for_sampler(
-                        request=request,
-                        max_retries=0,
+                async def v1():
+                    request = types.SaveWeightsForSamplerRequest(
+                        model_id=self._guaranteed_model_id(),
+                        path=name,
+                        seq_id=request_id + 1,
+                        ttl_seconds=ttl_seconds,
                     )
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.weights.save_for_sampler(
+                            request=request,
+                            max_retries=0,
+                        )
+
+                return await self._submit_on_wire(
+                    v1,
+                    "save_weights_for_sampler",
+                    lambda: wire_codec.encode_save_weights_for_sampler(
+                        seq_id=request_id + 1, path=name, ttl_seconds=ttl_seconds
+                    ),
+                    max_retries=0,
+                )
 
             async with self._take_turn(request_id):
                 future = await self.holder.execute_with_retries(_send_request)
@@ -958,11 +1049,16 @@ class TrainingClient(TelemetryProvider):
         @capture_exceptions(fatal=True)
         async def _get_info_async():
             async def _send_request():
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    request = types.GetInfoRequest(model_id=self._guaranteed_model_id())
-                    return await client.models.get_info(
-                        request=request,
-                    )
+                async def v1():
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        request = types.GetInfoRequest(model_id=self._guaranteed_model_id())
+                        return await client.models.get_info(
+                            request=request,
+                        )
+
+                return await self._trainer_wire().call(
+                    v1, lambda: _get_info_v2(self.holder, self._guaranteed_model_id())
+                )
 
             return await self.holder.execute_with_retries(_send_request)
 
@@ -1002,7 +1098,7 @@ class TrainingClient(TelemetryProvider):
         text = tokenizer.decode(tokens)
         ```
         """
-        return _get_tokenizer(self._guaranteed_model_id(), self.holder)
+        return _get_tokenizer(self._guaranteed_model_id(), self.holder, self._trainer_wire())
 
     def create_sampling_client(self, model_path: str, retry_config: RetryConfig | None = None) -> SamplingClient:
         """Create a SamplingClient from saved weights.
@@ -1032,7 +1128,9 @@ class TrainingClient(TelemetryProvider):
         return self.holder.get_telemetry()
 
 
-def _get_tokenizer(model_id: types.ModelID, holder: InternalClientHolder) -> PreTrainedTokenizer:
+def _get_tokenizer(
+    model_id: types.ModelID, holder: InternalClientHolder, wire_state: WireState | None = None
+) -> PreTrainedTokenizer:
     """Get tokenizer for a training model by fetching model info first."""
 
     async def _get_info_async():
@@ -1040,10 +1138,23 @@ def _get_tokenizer(model_id: types.ModelID, holder: InternalClientHolder) -> Pre
             request = types.GetInfoRequest(model_id=model_id)
             return await client.models.get_info(request=request)
 
-    info = holder.run_coroutine_threadsafe(_get_info_async()).result()
+    if wire_state is None:
+        info = holder.run_coroutine_threadsafe(_get_info_async()).result()
+    else:
+        info = holder.run_coroutine_threadsafe(
+            wire_state.call(_get_info_async, lambda: _get_info_v2(holder, model_id))
+        ).result()
     model_name = info.model_data.model_name
     assert model_name is not None, "This shouldn't happen: model_name is None"
 
     return _load_tokenizer_from_model_info(
         model_name, info.model_data.tokenizer_id, model_arch=getattr(info.model_data, "arch", None)
     )
+
+
+async def _get_info_v2(holder: InternalClientHolder, model_id: types.ModelID) -> types.GetInfoResponse:
+    with holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+        response, _ = await wire.call(
+            client, "get_info", wire_pb.GetInfoRequest(), wire_pb.GetInfoResponse, model_id=model_id
+        )
+    return wire_codec.decode_get_info(response)

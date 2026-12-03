@@ -21,10 +21,12 @@ from datetime import datetime, timezone
 from collections import deque
 from collections.abc import Awaitable
 
+from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
 from fireworks.training.sdk.types import RequestErrorCategory
 from fireworks.training.sdk._core._version import __version__
 from fireworks.training.sdk.types.severity import Severity
 from fireworks.training.sdk._core._exceptions import APIError, RequestFailedError
+from fireworks.training.sdk._wire.negotiation import session_wire_state
 from fireworks.training.sdk._core.lib.sync_only import sync_only
 from fireworks.training.sdk.types.generic_event import GenericEvent
 from fireworks.training.sdk.types.telemetry_batch import TelemetryBatch
@@ -139,8 +141,25 @@ class Telemetry:
 
     async def _send_batch(self, batch: TelemetryBatch) -> TelemetryResponse:
         with self._tinker_provider.aclient(ClientConnectionPoolType.TELEMETRY) as client:
-            request = _to_send_request(batch)
-            return await client.telemetry.send(request=request, timeout=HTTP_TIMEOUT_SECONDS)
+
+            async def v1() -> TelemetryResponse:
+                request = _to_send_request(batch)
+                return await client.telemetry.send(request=request, timeout=HTTP_TIMEOUT_SECONDS)
+
+            wire_state = session_wire_state(self._tinker_provider)
+
+            async def v2() -> TelemetryResponse:
+                await wire.call(
+                    client,
+                    "telemetry",
+                    wire_codec.encode_telemetry(batch),
+                    wire_pb.TelemetryResponse,
+                    session_id=batch.session_id,
+                    timeout=HTTP_TIMEOUT_SECONDS,
+                )
+                return TelemetryResponse(status="accepted")
+
+            return await wire_state.call(v1, v2)
 
     def _log(self, *events: TelemetryEvent) -> bool:
         with self._queue_lock:

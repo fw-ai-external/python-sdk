@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.43 (2026-12-03)
+
+Full Changelog: [v1.2.42...v1.2.43](https://github.com/fw-ai-external/python-sdk/compare/v1.2.42...v1.2.43)
+
+### Features
+* **training-sdk:** use the protobuf training API v2 with trainers that support it, and keep the JSON API v1 for other trainers. The SDK picks the version per trainer on its first call; the public API is unchanged.
+
 ## 1.2.42 (2026-12-02)
 
 Full Changelog: [v1.2.41...v1.2.42](https://github.com/fw-ai-external/python-sdk/compare/v1.2.41...v1.2.42)
