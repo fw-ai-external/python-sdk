@@ -14,6 +14,9 @@ from fireworks.training.sdk.errors import (
     _serverless_gateway_source_error,
 )
 from fireworks.training.sdk._core._qs import Querystring
+
+if TYPE_CHECKING:
+    from fireworks.lib.workload_identity import WorkloadIdentity, WorkloadIdentityAuth
 from fireworks.training.sdk._core._types import (
     NOT_GIVEN,
     Omit,
@@ -28,10 +31,14 @@ from fireworks.training.sdk._core._compat import cached_property
 from fireworks.training.sdk._core._version import PROTOCOL_CLIENT_VERSION, __version__
 from fireworks.training.sdk._core._constants import ACCEPT_TRAINING_API_VALUE, ACCEPT_TRAINING_API_HEADER
 from fireworks.training.sdk._core._streaming import AsyncStream as AsyncStream
-from fireworks.training.sdk._core._exceptions import APIStatusError
+from fireworks.training.sdk._core._exceptions import TrainingError, APIStatusError
 from fireworks.training.sdk._core._base_client import DEFAULT_MAX_RETRIES, AsyncAPIClient
 from fireworks.training.sdk.types.client_config_response import ClientConfigResponse
-from fireworks.training.sdk._core.lib._auth_token_provider import AuthTokenProvider, ApiKeyAuthProvider
+from fireworks.training.sdk._core.lib._auth_token_provider import (
+    AuthTokenProvider,
+    ApiKeyAuthProvider,
+    WorkloadIdentityAuthProvider,
+)
 
 if TYPE_CHECKING:
     from fireworks.training.sdk._core.resources import futures, telemetry
@@ -66,6 +73,7 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
         self,
         *,
         api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
         base_url: str | httpx.URL | None = None,
         timeout: Union[float, Timeout, None, NotGiven] = NOT_GIVEN,
         max_retries: int = DEFAULT_MAX_RETRIES,
@@ -93,12 +101,20 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
 
         This automatically infers the `api_key` argument from the `FIREWORKS_API_KEY` environment variable if it is not provided.
         """
-        if _auth is not None:
-            self._auth = _auth
-        else:
-            self._auth = ApiKeyAuthProvider(api_key=api_key)
+        if api_key is not None and workload_identity is not None:
+            raise TrainingError("The api_key and workload_identity client options are mutually exclusive")
 
         base_url = resolve_training_base_url(base_url)
+
+        if _auth is not None:
+            self._auth = _auth
+        elif workload_identity is not None:
+            self._auth = WorkloadIdentityAuthProvider(
+                workload_identity,
+                base_url=base_url,
+            )
+        else:
+            self._auth = ApiKeyAuthProvider(api_key=api_key)
 
         super().__init__(
             version=__version__,

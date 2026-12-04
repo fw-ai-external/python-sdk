@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import json
 import time
 import uuid
@@ -344,10 +345,11 @@ class DeploymentSampler(_RestClient):
         self,
         inference_url: str,
         model: str,
-        api_key: str,
+        api_key: str | None = None,
         tokenizer: PreTrainedTokenizerBase | None = None,
         concurrency_controller: SamplingConcurrencyController | None = None,
         *,
+        workload_identity: Any | None = None,
         additional_headers: dict[str, str] | None = None,
         request_context: dict[str, Any] | None = None,
         backend_managed_concurrency: bool = False,
@@ -356,7 +358,13 @@ class DeploymentSampler(_RestClient):
             raise TypeError("backend_managed_concurrency must be a bool")
         if backend_managed_concurrency and concurrency_controller is not None:
             raise ValueError("backend_managed_concurrency cannot be combined with a client concurrency limit")
-        super().__init__(api_key=api_key, base_url=inference_url, additional_headers=additional_headers)
+        super().__init__(
+            api_key=api_key,
+            base_url=inference_url,
+            additional_headers=additional_headers,
+            workload_identity=workload_identity,
+            _token_exchange_base_url=os.environ.get("FIREWORKS_BASE_URL") or "https://api.fireworks.ai",
+        )
         self.model = model
         self.tokenizer = tokenizer
         # Bounded so a caller that never drains cannot grow memory without
@@ -381,7 +389,8 @@ class DeploymentSampler(_RestClient):
         return DeploymentSampler(
             inference_url=self.base_url,
             model=self.model,
-            api_key=self.api_key,
+            api_key=None if self._workload_identity_auth is not None else self.api_key,
+            workload_identity=self._workload_identity_auth,
             tokenizer=self.tokenizer,
             concurrency_controller=None if backend_managed_concurrency else self.concurrency_controller,
             additional_headers=self.additional_headers,
@@ -527,9 +536,9 @@ class DeploymentSampler(_RestClient):
         if additional_headers_snapshot is not None:
             return self._headers_from_additional(
                 additional_headers_snapshot,
-                Authorization=f"Bearer {self.api_key}",
+                Authorization=self._bearer_auth_header(),
             )
-        return self._headers(Authorization=f"Bearer {self.api_key}")
+        return self._headers(Authorization=self._bearer_auth_header())
 
     _HOTLOAD_RETRY_INTERVAL_S = 5.0
     _HOTLOAD_MAX_RETRIES = 10

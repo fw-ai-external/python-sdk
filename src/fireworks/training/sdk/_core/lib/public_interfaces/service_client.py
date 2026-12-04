@@ -66,7 +66,9 @@ class ServiceClient(TelemetryProvider):
         project_id: str | None = None,
         **kwargs: Any,
     ):
-        default_headers = _get_default_headers() | kwargs.pop("default_headers", {})
+        default_headers = _get_default_headers(
+            include_env_api_key=kwargs.get("workload_identity") is None
+        ) | kwargs.pop("default_headers", {})
         kwargs["_strict_response_validation"] = True
         self.holder = InternalClientHolder(
             user_metadata=user_metadata,
@@ -492,10 +494,10 @@ class ServiceClient(TelemetryProvider):
         return self.holder.get_telemetry()
 
 
-def _get_default_headers() -> dict[str, str]:
+def _get_default_headers(*, include_env_api_key: bool = True) -> dict[str, str]:
     headers = {}
 
-    if api_key := resolve_api_key():
+    if include_env_api_key and (api_key := resolve_api_key()):
         headers["X-API-Key"] = api_key
 
     if (client_id := os.environ.get("CLOUDFLARE_ACCESS_CLIENT_ID")) and "CF-Access-Client-Id" not in headers:
