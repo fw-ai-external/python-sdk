@@ -95,6 +95,20 @@ class _ComputeLogprobsRPC(SidecarRPC):
         return target.compute_logprobs(prompt=self.prompt)
 
 
+def _subprocess_sampling_from_env() -> bool:
+    return os.environ.get("TINKER_SUBPROCESS_SAMPLING", "").lower() in ("1", "true", "yes")
+
+
+def _reject_subprocess_sampling_with_workload_identity(holder: Any) -> None:
+    if getattr(holder, "_workload_identity_auth", None) is not None:
+        raise ValueError(
+            "Subprocess sampling (TINKER_SUBPROCESS_SAMPLING=1 or subprocess_sampling=True) "
+            "is not supported with workload_identity: the sidecar would need the subject "
+            "token provider serialized into it. Disable subprocess sampling, or authenticate "
+            "this client with api_key."
+        )
+
+
 class SamplingClient(TelemetryProvider, QueueStateObserver):
     """Client for text generation and inference from trained or base models.
 
@@ -177,13 +191,10 @@ class SamplingClient(TelemetryProvider, QueueStateObserver):
 
         # Subprocess isolation: read env var if not explicitly set
         if subprocess_sampling is None:
-            subprocess_sampling = os.environ.get("TINKER_SUBPROCESS_SAMPLING", "").lower() in (
-                "1",
-                "true",
-                "yes",
-            )
+            subprocess_sampling = _subprocess_sampling_from_env()
         self._sampling_client_sidecar_handle: SidecarHandle | None = None
         if subprocess_sampling:
+            _reject_subprocess_sampling_with_workload_identity(holder)
             from fireworks.training.sdk._core.lib.sidecar import _inside_sidecar
 
             if not _inside_sidecar:
@@ -199,6 +210,8 @@ class SamplingClient(TelemetryProvider, QueueStateObserver):
         sampling_session_id: str | None,
         retry_config: RetryConfig | None,
     ) -> SamplingClient:
+        if _subprocess_sampling_from_env():
+            _reject_subprocess_sampling_with_workload_identity(holder)
         if sampling_session_id is None:
             sampling_session_id = await holder._create_sampling_session(model_path=model_path, base_model=base_model)
         return SamplingClient(holder, sampling_session_id=sampling_session_id, retry_config=retry_config)
@@ -437,7 +450,16 @@ class SamplingClient(TelemetryProvider, QueueStateObserver):
         bool flag is stored. The unpickled copy creates its own handle via
         the per-process sidecar singleton. Do not add ``__getstate__``
         without preserving this behavior.
+
+        Workload-identity-authenticated clients cannot be pickled because
+        subject token providers are not serialized across processes.
         """
+        if getattr(self.holder, "_workload_identity_auth", None) is not None:
+            raise TypeError(
+                "Cannot pickle a workload-identity-authenticated SamplingClient because "
+                "subject token providers are not serialized across processes. Configure "
+                "workload_identity in the worker process or pass a credential-free sampler handle."
+            )
         return (
             _unpickle_sampling_client,
             (

@@ -39,7 +39,7 @@ import numpy as np
 from pydantic import Field, BaseModel, StrictBool, field_validator, model_validator
 
 from fireworks.training.sdk import types
-from fireworks.training.sdk._core import APIStatusError, SamplingClient
+from fireworks.training.sdk._core import TrainingError, APIStatusError, SamplingClient
 from fireworks.training.sdk._core._compat import model_dump as _training_model_dump
 from fireworks.training.sdk.kimi_k2_identity import get_k2_profile
 from fireworks.training.sdk.tokenizer_identity import (
@@ -51,9 +51,15 @@ from fireworks.training.sdk.tokenizer_identity import (
     is_standard_tokenizer_model_name,
     requires_code_free_tokenizer_loading,
 )
+from fireworks.training.sdk._core.lib._auth_token_provider import (
+    extract_workload_identity_auth,
+    resolve_workload_identity_auth,
+)
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
+
+    from fireworks.lib.workload_identity import WorkloadIdentity, WorkloadIdentityAuth
 from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
 from fireworks.training.sdk._comms import Comms, comms_context
 from fireworks.training.sdk.routing import RoutingReferences, RoutingMatrixFormat
@@ -302,19 +308,28 @@ class _SamplingClientPickleState:
 
 
 def _unpickle_firetitan_sampling_client(
-    state: _SamplingClientPickleState, tokenizer: Any | None = None
+    state: _SamplingClientPickleState,
+    tokenizer: Any | None = None,
+    *,
+    workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
 ) -> "FiretitanSamplingClient":
     """Rebuild a ``FiretitanSamplingClient`` from a pickle or sampler handle."""
-    api_key = state.api_key or _fireworks_api_key(None)
-    if not api_key:
-        raise RuntimeError(
-            "This sampler handle carries no credentials: set FIREWORKS_API_KEY or pass api_key= "
-            "to FiretitanSamplingClient.from_sampler_handle."
-        )
+    if workload_identity is not None:
+        if state.api_key is not None:
+            raise TrainingError("The api_key and workload_identity client options are mutually exclusive")
+        api_key: str | None = None
+    else:
+        api_key = state.api_key or _fireworks_api_key(None)
+        if not api_key:
+            raise RuntimeError(
+                "This sampler handle carries no credentials: set FIREWORKS_API_KEY, pass api_key=, "
+                "or pass workload_identity= to FiretitanSamplingClient.from_sampler_handle."
+            )
     client = FiretitanSamplingClient.create(
         inference_url=state.inference_url,
         model=state.model,
         api_key=api_key,
+        workload_identity=workload_identity,
         tokenizer=tokenizer,
         additional_headers=state.additional_headers,
         concurrency_controller=(
@@ -368,7 +383,8 @@ class FiretitanSamplingClient(SamplingClient):
         *,
         inference_url: str,
         model: str,
-        api_key: str,
+        api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
         tokenizer: PreTrainedTokenizerBase | None = None,
         concurrency_controller: SamplingConcurrencyController | None = None,
         additional_headers: dict[str, str] | None = None,
@@ -379,6 +395,7 @@ class FiretitanSamplingClient(SamplingClient):
             inference_url=inference_url,
             model=model,
             api_key=api_key,
+            workload_identity=workload_identity,
             tokenizer=tokenizer,
             concurrency_controller=concurrency_controller,
             additional_headers=additional_headers,
@@ -405,7 +422,7 @@ class FiretitanSamplingClient(SamplingClient):
             r3_binding_required=bool(getattr(sampler, "_r3_binding_required", False)),
             fixed_concurrency=fixed_concurrency,
             backend_managed_concurrency=controller is None,
-            api_key=sampler.api_key,
+            api_key=None if extract_workload_identity_auth(sampler) is not None else sampler.api_key,
         )
 
     def __reduce__(self):
@@ -418,7 +435,20 @@ class FiretitanSamplingClient(SamplingClient):
         the client, so it must be picklable (HuggingFace tokenizers are). Use
         ``get_sampler_handle`` to hand a sampler to another process without
         credentials.
+
+        Workload-identity-authenticated clients cannot be pickled directly
+        because subject token providers are not serialized across processes;
+        pass ``get_sampler_handle()`` and call
+        ``FiretitanSamplingClient.from_sampler_handle(handle, workload_identity=...)``
+        in the worker instead.
         """
+        if extract_workload_identity_auth(self.deployment_sampler) is not None:
+            raise TypeError(
+                "Cannot pickle a workload-identity-authenticated FiretitanSamplingClient because "
+                "subject token providers are not serialized across processes. Pass "
+                "get_sampler_handle() to the worker and call "
+                "FiretitanSamplingClient.from_sampler_handle(handle, workload_identity=...)."
+            )
         return (_unpickle_firetitan_sampling_client, (self._pickle_state(), self.deployment_sampler.tokenizer))
 
     def get_sampler_handle(self) -> str:
@@ -427,8 +457,8 @@ class FiretitanSamplingClient(SamplingClient):
         A pickle-free alternative for passing the sampler to another process:
         ``FiretitanSamplingClient.from_sampler_handle`` creates a client for the
         same sampler that authenticates with that process's credentials. The
-        handle drops the API key and credential-like headers, and does not carry
-        the tokenizer.
+        handle drops the API key, workload identity provider, and
+        credential-like headers, and does not carry the tokenizer.
         """
         state = self._pickle_state()
         headers = {key: value for key, value in state.additional_headers.items() if not _is_credential_header(key)}
@@ -441,20 +471,30 @@ class FiretitanSamplingClient(SamplingClient):
 
     @staticmethod
     def from_sampler_handle(
-        handle: str, *, api_key: str | None = None, tokenizer: Any | None = None
+        handle: str,
+        *,
+        api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
+        tokenizer: Any | None = None,
     ) -> "FiretitanSamplingClient":
         """Create a client for the sampler behind ``handle``.
 
-        Authenticates with ``api_key``, or ``FIREWORKS_API_KEY`` from this
-        process's environment.
+        Authenticates with ``workload_identity``, ``api_key``, or
+        ``FIREWORKS_API_KEY`` from this process's environment.
         """
+        if api_key is not None and workload_identity is not None:
+            raise TrainingError("The api_key and workload_identity client options are mutually exclusive")
         fields_ = json.loads(base64.urlsafe_b64decode(handle))
         state = _SamplingClientPickleState(**{**fields_, "api_key": api_key})
         # Credential headers were dropped when the handle was built; the
         # receiving process supplies its own from its environment (e.g.
         # Cloudflare Access), without overriding carried headers.
         state = replace(state, additional_headers=_serverless_caller_headers(state.additional_headers))
-        return _unpickle_firetitan_sampling_client(state, tokenizer)
+        return _unpickle_firetitan_sampling_client(
+            state,
+            tokenizer,
+            workload_identity=workload_identity,
+        )
 
     @staticmethod
     def _training_types():
@@ -3513,17 +3553,23 @@ class FiretitanServiceClient(ServiceClient):
     """
 
     def __init__(
-        self, *args: Any, api_key: str | None = None, release_channel: str | None = None, **kwargs: Any
+        self,
+        *args: Any,
+        api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
+        release_channel: str | None = None,
+        **kwargs: Any,
     ) -> None:
         if release_channel is not None and not isinstance(release_channel, str):
             raise ValueError("release_channel must be a string or None")
+        if api_key is not None and workload_identity is not None:
+            raise TrainingError("The api_key and workload_identity client options are mutually exclusive")
         project_id = kwargs.get("project_id", args[1] if len(args) > 1 else None)
         if project_id is not None:
             raise NotImplementedError(
                 "Fireworks training does not support Tinker project assignment. "
                 "Use Fireworks account and trainer identifiers."
             )
-        api_key = _fireworks_api_key(api_key)
         self._managed_config = kwargs.pop("managed_config", None)
         managed_base_url = kwargs.pop("managed_base_url", None)
         constructor_base_url = kwargs.get("base_url")
@@ -3538,7 +3584,22 @@ class FiretitanServiceClient(ServiceClient):
         self._managed_handle: Any | None = None
         self._managed_lifecycle_lock = threading.RLock()
         self._service_closed = False
-        self._fireworks_api_key = api_key if api_key and not api_key.startswith("tml-") else None
+        self._workload_identity_auth: WorkloadIdentityAuth | None = None
+        if workload_identity is not None:
+            self._fireworks_api_key: str | None = None
+            wif_base_url = (
+                constructor_base_url or self._managed_base_url
+                if self._managed_config is not None or managed_base_url is not None
+                else str(resolve_training_base_url(constructor_base_url))
+            )
+            self._workload_identity_auth = resolve_workload_identity_auth(
+                workload_identity,
+                base_url=wif_base_url,
+            )
+            api_key = None
+        else:
+            api_key = _fireworks_api_key(api_key)
+            self._fireworks_api_key = api_key if api_key and not api_key.startswith("tml-") else None
         self._created_training_configs: set[_TrainingKey] = set()
         self._training_clients: list[FiretitanTrainingClient] = []
         self._created_base_model = False
@@ -3573,6 +3634,15 @@ class FiretitanServiceClient(ServiceClient):
                     headers[TRAINING_RELEASE_CHANNEL_HEADER] = release_channel
                 kwargs["default_headers"] = headers
         self._serverless_caller_headers = _serverless_caller_headers(kwargs.get("default_headers"))
+        if self._workload_identity_auth is not None:
+            kwargs.setdefault("_client_config", dict(FIRETITAN_TINKER_CLIENT_CONFIG))
+            super().__init__(
+                *args,
+                api_key=None,
+                workload_identity=self._workload_identity_auth,
+                **kwargs,
+            )
+            return
         if self._fireworks_api_key is not None:
             headers = dict(kwargs.pop("default_headers", None) or {})
             headers.setdefault("X-API-Key", self._fireworks_api_key)
@@ -3718,13 +3788,13 @@ class FiretitanServiceClient(ServiceClient):
             metrics[str(key)] = number
         if not metrics:
             return
-        if not self._fireworks_api_key:
+        if not self._fireworks_api_key and getattr(self, "_workload_identity_auth", None) is None:
             raise RuntimeError("Cannot report training metrics without a Fireworks API key")
         # lazy: fireworks_client imports the service client
         from fireworks.training.sdk.fireworks_client import FireworksClient
 
         with FireworksClient(
-            api_key=self._fireworks_api_key,
+            **self._rest_auth_kwargs("reporting training metrics"),
             base_url=_fireworks_api_root_url(getattr(self, "_managed_base_url", None)),
             additional_headers=getattr(self, "_managed_additional_headers", None),
         ) as fw_client:
@@ -3755,14 +3825,14 @@ class FiretitanServiceClient(ServiceClient):
         session_id = self.training_session_id
         if session_id is None:
             return
-        if not self._fireworks_api_key:
+        if not self._fireworks_api_key and getattr(self, "_workload_identity_auth", None) is None:
             raise RuntimeError(
                 f"Cannot resolve the account for training session {session_id!r}; the service has no API key."
             )
         from fireworks.training.sdk.fireworks_client import FireworksClient
 
         with FireworksClient(
-            api_key=self._fireworks_api_key,
+            **self._rest_auth_kwargs("deleting a training session"),
             base_url=_fireworks_api_root_url(getattr(self, "_managed_base_url", None)),
             additional_headers=getattr(self, "_managed_additional_headers", None),
         ) as fw_client:
@@ -3804,13 +3874,15 @@ class FiretitanServiceClient(ServiceClient):
         # two threads both resolve (idempotent, same answer); never a premature None.
         account: str | None = None
         api_key = getattr(self, "_fireworks_api_key", None)
-        if api_key:
+        wif_auth = getattr(self, "_workload_identity_auth", None)
+        if api_key or wif_auth is not None:
             try:
                 from fireworks.training.sdk.fireworks_client import FireworksClient
 
                 base_url = _fireworks_api_root_url(getattr(self, "_managed_base_url", None))
                 account = FireworksClient(
                     api_key=api_key,
+                    workload_identity=wif_auth,
                     base_url=base_url,
                     additional_headers=getattr(self, "_managed_additional_headers", None),
                 ).account_id
@@ -3970,7 +4042,7 @@ class FiretitanServiceClient(ServiceClient):
         creates no training run and uses no concurrent-training-run quota."""
         body = {"base_model": base_model} if base_model is not None else {"training_run": training_run}
         with _RestClient(
-            api_key=self._require_fireworks_api_key("serverless sampling"),
+            **self._rest_auth_kwargs("serverless sampling"),
             base_url=serverless_base_url,
             additional_headers=self._serverless_sampling_headers(),
         ) as rest:
@@ -4009,6 +4081,7 @@ class FiretitanServiceClient(ServiceClient):
         cls,
         *,
         api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
         managed_config=None,
         base_url: str | None = None,
         inference_url: str | None = None,
@@ -4025,7 +4098,10 @@ class FiretitanServiceClient(ServiceClient):
         ``"none"`` as a managed config keyword to control future-request prefix
         reuse across sampler hotloads.
         """
-        api_key = _fireworks_api_key(api_key)
+        if api_key is not None and workload_identity is not None:
+            raise TrainingError("The api_key and workload_identity client options are mutually exclusive")
+        if workload_identity is None:
+            api_key = _fireworks_api_key(api_key)
         base_url = _fireworks_base_url(base_url)
         if managed_config is None:
             managed_config = _managed_config_from_kwargs(managed_config_kwargs)
@@ -4035,6 +4111,7 @@ class FiretitanServiceClient(ServiceClient):
         return cls(
             base_url=base_url,
             api_key=api_key,
+            workload_identity=workload_identity,
             managed_config=managed_config,
             managed_base_url=base_url,
             managed_inference_url=inference_url,
@@ -4080,10 +4157,10 @@ class FiretitanServiceClient(ServiceClient):
                 raise RuntimeError("FiretitanServiceClient is closed")
             if self._managed_handle is not None:
                 return self._managed_handle
-            if self._fireworks_api_key is None:
+            if self._fireworks_api_key is None and getattr(self, "_workload_identity_auth", None) is None:
                 raise ValueError(
-                    "FireTitan SDK-managed Tinker compatibility requires a Fireworks API key. "
-                    "Construct FiretitanServiceClient with api_key=fw_... or set FIREWORKS_API_KEY."
+                    "FireTitan SDK-managed Tinker compatibility requires a Fireworks API key or workload_identity. "
+                    "Construct FiretitanServiceClient with api_key=fw_..., workload_identity=..., or set FIREWORKS_API_KEY."
                 )
             return self._provision_managed_handle(managed_config, user_metadata=user_metadata)
 
@@ -4101,7 +4178,7 @@ class FiretitanServiceClient(ServiceClient):
         from fireworks.training.sdk.managed import _create_managed_tinker_client
 
         self._managed_handle = _create_managed_tinker_client(
-            api_key=self._fireworks_api_key,
+            **self._rest_auth_kwargs("SDK-managed training"),
             config=managed_config,
             user_metadata=user_metadata,
             base_url=self._managed_base_url,
@@ -5092,7 +5169,7 @@ class FiretitanServiceClient(ServiceClient):
                 return FiretitanSamplingClient.create(
                     inference_url=serverless_base_url,
                     model=serverless_model,
-                    api_key=self._require_fireworks_api_key("serverless sampling"),
+                    **self._rest_auth_kwargs("serverless sampling"),
                     additional_headers=additional_headers,
                 )
             self.hotload_sampler_snapshot(model_path)
@@ -5133,7 +5210,7 @@ class FiretitanServiceClient(ServiceClient):
             return FiretitanSamplingClient.create(
                 inference_url=serverless_base_url,
                 model=serverless_model,
-                api_key=self._require_fireworks_api_key("serverless sampling"),
+                **self._rest_auth_kwargs("serverless sampling"),
                 additional_headers=additional_headers,
             )
 
@@ -5171,6 +5248,12 @@ class FiretitanServiceClient(ServiceClient):
         handle = getattr(self, "_managed_handle", None)
         return bool(handle is not None and getattr(handle, "requires_initial_sampler_sync", False))
 
+    def _rest_auth_kwargs(self, operation: str) -> dict[str, Any]:
+        wif_auth = getattr(self, "_workload_identity_auth", None)
+        if wif_auth is not None:
+            return {"workload_identity": wif_auth}
+        return {"api_key": self._require_fireworks_api_key(operation)}
+
     def _require_fireworks_api_key(self, operation: str) -> str:
         api_key = getattr(self, "_fireworks_api_key", None)
         if api_key is None:
@@ -5188,7 +5271,7 @@ class FiretitanServiceClient(ServiceClient):
         if deploy_mgr is not None:
             return deploy_mgr
         return DeploymentManager(
-            api_key=self._require_fireworks_api_key("deployment management"),
+            **self._rest_auth_kwargs("deployment management"),
             base_url=getattr(self, "_managed_base_url", None) or DEFAULT_FIREWORKS_API_URL,
             inference_url=getattr(self, "_managed_inference_url", None),
             hotload_api_url=getattr(self, "_managed_hotload_api_url", None),
@@ -5243,7 +5326,7 @@ class FiretitanServiceClient(ServiceClient):
                 or DEFAULT_FIREWORKS_API_URL
             ),
             model=model,
-            api_key=self._require_fireworks_api_key("deployment sampling"),
+            **self._rest_auth_kwargs("deployment sampling"),
             tokenizer=tokenizer,
             concurrency_controller=concurrency_controller,
             backend_managed_concurrency=backend_managed_concurrency,
@@ -5464,14 +5547,14 @@ class FiretitanServiceClient(ServiceClient):
             _create_managed_tinker_client,
         )
 
-        if self._fireworks_api_key is None:
+        if self._fireworks_api_key is None and getattr(self, "_workload_identity_auth", None) is None:
             raise ValueError(
-                "Provisioning a separate reference trainer requires a Fireworks API key. "
-                "Construct FiretitanServiceClient with api_key=fw_... or set FIREWORKS_API_KEY."
+                "Provisioning a separate reference trainer requires a Fireworks API key or workload_identity. "
+                "Construct FiretitanServiceClient with api_key=fw_..., workload_identity=..., or set FIREWORKS_API_KEY."
             )
         reference_config = _reference_managed_config(self._managed_config)
         handle = _create_managed_tinker_client(
-            api_key=self._fireworks_api_key,
+            **self._rest_auth_kwargs("reference trainer provisioning"),
             config=reference_config,
             user_metadata=user_metadata,
             base_url=self._managed_base_url,

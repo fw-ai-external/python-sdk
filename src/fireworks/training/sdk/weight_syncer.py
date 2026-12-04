@@ -58,6 +58,7 @@ from fireworks.training.sdk._snapshot_chain import (
     build_incremental_metadata,
     resolve_next_checkpoint_type,
 )
+from fireworks.training.sdk._core.lib._auth_token_provider import extract_workload_identity_auth
 
 logger = logging.getLogger(__name__)
 
@@ -427,11 +428,12 @@ class WeightSyncer:
 
     def get_deployment_sampler(self, tokenizer: PreTrainedTokenizerBase | None = None) -> DeploymentSampler:
         """Get the deployment's current sampler."""
-
+        deploy_wif = extract_workload_identity_auth(self.deploy_mgr)
         return DeploymentSampler(
             inference_url=self.deploy_mgr.inference_url,
             model=self._get_model(),
-            api_key=self.deploy_mgr.api_key,
+            api_key=None if deploy_wif is not None else self.deploy_mgr.api_key,
+            workload_identity=deploy_wif,
             tokenizer=tokenizer,
         )
 
