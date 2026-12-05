@@ -2,7 +2,8 @@
 
 Provides composable credential providers that plug into httpx's auth flow:
 - AuthTokenProvider: abstract base (httpx.Auth) — subclasses implement get_token()
-- ApiKeyAuthProvider: resolves from api_key arg or FIREWORKS_API_KEY env var
+- ApiKeyAuthProvider: resolves from api_key arg or FIREWORKS_API_KEY env var;
+  a key from FIREWORKS_API_KEY_FILE is reread on every request
 - CredentialCmdAuthProvider: runs a command on every call for fresh credentials
 - WorkloadIdentityAuthProvider: exchanges an OIDC token via fireworks.lib.workload_identity
 - resolve_auth_provider(): factory that picks the right provider
@@ -18,6 +19,7 @@ from collections.abc import Generator, AsyncGenerator
 
 import httpx
 
+from fireworks.training.sdk._api_key_file import RenewedApiKey
 from fireworks.training.sdk._core._exceptions import TrainingError
 
 if TYPE_CHECKING:
@@ -118,7 +120,12 @@ def resolve_workload_identity_auth(
 
 
 class ApiKeyAuthProvider(AuthTokenProvider):
-    """Resolves api_key from constructor arg or FIREWORKS_API_KEY env var."""
+    """Resolves api_key from constructor arg or FIREWORKS_API_KEY env var.
+
+    A key that came from ``FIREWORKS_API_KEY_FILE`` is reread from that file
+    on every request, so a key the host renews in place is picked up by the
+    same long-lived client (see ``RenewedApiKey``).
+    """
 
     def __init__(self, api_key: str | None = None) -> None:
         resolved = resolve_api_key(api_key)
@@ -127,10 +134,10 @@ class ApiKeyAuthProvider(AuthTokenProvider):
                 "The api_key client option must be set either by passing api_key to the client"
                 " or by setting the FIREWORKS_API_KEY environment variable"
             )
-        self._token = resolved
+        self._key = RenewedApiKey.resolve(resolved)
 
     async def get_token(self) -> str | None:
-        return self._token
+        return self._key.current()
 
 
 class CredentialCmdAuthProvider(AuthTokenProvider):
