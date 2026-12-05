@@ -14,6 +14,9 @@ from fireworks.training.sdk.errors import (
     _serverless_gateway_source_error,
 )
 from fireworks.training.sdk._core._qs import Querystring
+
+if TYPE_CHECKING:
+    from fireworks.lib.workload_identity import WorkloadIdentity, WorkloadIdentityAuth
 from fireworks.training.sdk._core._types import (
     NOT_GIVEN,
     Omit,
@@ -26,11 +29,16 @@ from fireworks.training.sdk._core._types import (
 from fireworks.training.sdk._core._utils import is_given, get_async_library
 from fireworks.training.sdk._core._compat import cached_property
 from fireworks.training.sdk._core._version import PROTOCOL_CLIENT_VERSION, __version__
+from fireworks.training.sdk._core._constants import ACCEPT_TRAINING_API_VALUE, ACCEPT_TRAINING_API_HEADER
 from fireworks.training.sdk._core._streaming import AsyncStream as AsyncStream
-from fireworks.training.sdk._core._exceptions import APIStatusError
+from fireworks.training.sdk._core._exceptions import TrainingError, APIStatusError
 from fireworks.training.sdk._core._base_client import DEFAULT_MAX_RETRIES, AsyncAPIClient
 from fireworks.training.sdk.types.client_config_response import ClientConfigResponse
-from fireworks.training.sdk._core.lib._auth_token_provider import AuthTokenProvider, ApiKeyAuthProvider
+from fireworks.training.sdk._core.lib._auth_token_provider import (
+    AuthTokenProvider,
+    ApiKeyAuthProvider,
+    WorkloadIdentityAuthProvider,
+)
 
 if TYPE_CHECKING:
     from fireworks.training.sdk._core.resources import futures, telemetry
@@ -65,6 +73,7 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
         self,
         *,
         api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
         base_url: str | httpx.URL | None = None,
         timeout: Union[float, Timeout, None, NotGiven] = NOT_GIVEN,
         max_retries: int = DEFAULT_MAX_RETRIES,
@@ -92,12 +101,20 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
 
         This automatically infers the `api_key` argument from the `FIREWORKS_API_KEY` environment variable if it is not provided.
         """
-        if _auth is not None:
-            self._auth = _auth
-        else:
-            self._auth = ApiKeyAuthProvider(api_key=api_key)
+        if api_key is not None and workload_identity is not None:
+            raise TrainingError("The api_key and workload_identity client options are mutually exclusive")
 
         base_url = resolve_training_base_url(base_url)
+
+        if _auth is not None:
+            self._auth = _auth
+        elif workload_identity is not None:
+            self._auth = WorkloadIdentityAuthProvider(
+                workload_identity,
+                base_url=base_url,
+            )
+        else:
+            self._auth = ApiKeyAuthProvider(api_key=api_key)
 
         super().__init__(
             version=__version__,
@@ -183,6 +200,7 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
         return {
             **super().default_headers,
             "X-Stainless-Async": f"async:{get_async_library()}",
+            ACCEPT_TRAINING_API_HEADER: ACCEPT_TRAINING_API_VALUE,
             **self._custom_headers,
         }
 
@@ -235,6 +253,20 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
     # Alias for `copy` for nicer inline usage, e.g.
     # client.with_options(timeout=10).foo.create(...)
     with_options = copy
+
+    @override
+    def _make_status_error_from_response(self, response: httpx.Response) -> APIStatusError:
+        # lazy: the v2 wire module imports this client module for typing.
+        from fireworks.training.sdk._wire.transport import decode_error_response
+
+        decoded = decode_error_response(response)
+        if decoded is None:
+            return super()._make_status_error_from_response(response)
+        # A Training API v2 Error body: same exception class per status as v1.
+        err_msg, body, source = decoded
+        exc = self._make_status_error(err_msg, body=body, response=response)
+        _attach_training_error_source(exc, source)
+        return exc
 
     @override
     def _make_status_error(self, err_msg: str, *, body: object, response: httpx.Response) -> APIStatusError:

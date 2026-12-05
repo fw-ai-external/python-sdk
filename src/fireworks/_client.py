@@ -195,7 +195,9 @@ class Fireworks(SyncAPIClient):
         else:
             self._workload_identity_auth = WorkloadIdentityAuth(
                 workload_identity=workload_identity,
-                token_exchange_url=token_exchange_url or token_exchange_url_for(base_url),
+                token_exchange_url=token_exchange_url
+                or workload_identity.get("token_exchange_url")
+                or token_exchange_url_for(base_url),
                 http_client=self._client,
                 max_retries=max_retries,
             )
@@ -554,7 +556,9 @@ class AsyncFireworks(AsyncAPIClient):
         else:
             self._workload_identity_auth = WorkloadIdentityAuth(
                 workload_identity=workload_identity,
-                token_exchange_url=token_exchange_url or token_exchange_url_for(base_url),
+                token_exchange_url=token_exchange_url
+                or workload_identity.get("token_exchange_url")
+                or token_exchange_url_for(base_url),
                 async_http_client=self._client,
                 max_retries=max_retries,
             )

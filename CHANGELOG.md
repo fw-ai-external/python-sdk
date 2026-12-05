@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.43 (2026-12-05)
+
+Full Changelog: [v1.2.42...v1.2.43](https://github.com/fw-ai-external/python-sdk/compare/v1.2.42...v1.2.43)
+
+### Features
+* **training-sdk:** use the protobuf training API v2 with trainers that support it, and keep the JSON API v1 for other trainers. The SDK picks the version per trainer on its first call; the public API is unchanged.
+* **client (private preview):** keep the workload identity federation token exchange default at `https://api.fireworks.ai/inference/v1/oauth/token` and accept `token_exchange_url` in `WorkloadIdentity` while retaining the existing client option.
+* **training-sdk (private preview):** authenticate training clients and managers (`FiretitanServiceClient`, `FireworksClient`, `TrainerJobManager`, `DeploymentManager`, `DeploymentSampler`, `FiretitanSamplingClient`) with workload identity federation via `workload_identity=`, reusing the shared token exchange, caching, and 401 refresh logic against the control-plane `/v1/oauth/token` (default `https://gateway.fireworks.ai/v1/oauth/token`).
+
+### Bug Fixes
+* **training-sdk:** when `FIREWORKS_API_KEY_FILE` names the file the API key came from, reread it on every request, so a long-lived client keeps working after its host renews the key in place. This covers training requests, the JWT exchange and REST management calls; other keys stay static.
+
 ## 1.2.42 (2026-12-02)
 
 Full Changelog: [v1.2.41...v1.2.42](https://github.com/fw-ai-external/python-sdk/compare/v1.2.41...v1.2.42)

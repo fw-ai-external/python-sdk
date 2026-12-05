@@ -130,7 +130,7 @@ Functionality between the synchronous and asynchronous clients is otherwise iden
 > [!NOTE]
 > Private preview: the token endpoint must be enabled for your account.
 
-Workloads with an OIDC identity (Kubernetes, Azure, GCP, CI) can authenticate without a long-lived API key. The client exchanges the workload's token at `https://api.fireworks.ai/inference/v1/oauth/token` (or `<base_url>/v1/oauth/token` with a custom `base_url`; set `token_exchange_url` to override it) for a short-lived Fireworks API key, caches it, and refreshes it before it expires. The exchange uses the client's `http_client`, so proxy and TLS settings apply to it, and retries timeouts, connection errors, 429 and 5xx responses up to `max_retries` times. If the API rejects the key with a 401, the client exchanges for a new key and retries the request once.
+Workloads with an OIDC identity (Kubernetes, Azure, GCP, CI) can authenticate without a long-lived API key. The client exchanges the workload's token at `https://api.fireworks.ai/inference/v1/oauth/token` (or `<base_url>/v1/oauth/token` with a custom `base_url`; set `"token_exchange_url"` inside `workload_identity` to override it) for a short-lived Fireworks API key, caches it, and refreshes it before it expires. The exchange uses the client's `http_client`, so proxy and TLS settings apply to it, and retries timeouts, connection errors, 429 and 5xx responses up to `max_retries` times. If the API rejects the key with a 401, the client exchanges for a new key and retries the request once.
 
 ```python
 from fireworks import Fireworks

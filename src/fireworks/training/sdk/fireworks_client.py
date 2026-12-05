@@ -203,16 +203,19 @@ class FireworksClient(_RestClient):
 
     def __init__(
         self,
-        api_key: str,
+        api_key: str | None = None,
         base_url: str = "https://api.fireworks.ai",
         additional_headers: dict[str, str] | None = None,
         verify_ssl: bool | None = None,
+        *,
+        workload_identity: Any | None = None,
     ):
         super().__init__(
             api_key=api_key,
             base_url=base_url,
             additional_headers=additional_headers,
             verify_ssl=verify_ssl,
+            workload_identity=workload_identity,
         )
 
     def model_is_moe(self, model: str) -> bool:

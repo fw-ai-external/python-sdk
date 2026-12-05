@@ -507,6 +507,11 @@ message TrainingResult {
 message FuturePending {
   bool checkpoint_loading = 1;
   string message = 2;
+  // How far the call's checkpoint or weights I/O has come, such as
+  // "Preparing checkpoint: 42%, about 12 min left" or "Saving checkpoint: 61%".
+  // Empty while the call runs no such I/O. It never changes checkpoint_loading
+  // or message.
+  string progress = 3;
 }
 
 message FutureMetadata {

@@ -8,6 +8,8 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from fireworks.training.sdk import types
+from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
+from fireworks.training.sdk._wire.negotiation import model_wire_state, session_wire_state
 from fireworks.training.sdk._core.lib.sync_only import sync_only
 from fireworks.training.sdk._core.lib.telemetry import Telemetry, capture_exceptions
 from fireworks.training.sdk._core.lib.retry_handler import RetryConfig
@@ -64,7 +66,9 @@ class ServiceClient(TelemetryProvider):
         project_id: str | None = None,
         **kwargs: Any,
     ):
-        default_headers = _get_default_headers() | kwargs.pop("default_headers", {})
+        default_headers = _get_default_headers(
+            include_env_api_key=kwargs.get("workload_identity") is None
+        ) | kwargs.pop("default_headers", {})
         kwargs["_strict_response_validation"] = True
         self.holder = InternalClientHolder(
             user_metadata=user_metadata,
@@ -80,8 +84,18 @@ class ServiceClient(TelemetryProvider):
         @capture_exceptions(fatal=True)
         async def _get_server_capabilities_async():
             async def _send_request():
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.service.get_server_capabilities()
+                async def v1():
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.service.get_server_capabilities()
+
+                async def v2():
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        response, _ = await wire.call(
+                            client, "get_server_capabilities", None, wire_pb.ServerCapabilities
+                        )
+                    return wire_codec.decode_server_capabilities(response)
+
+                return await session_wire_state(self.holder).call(v1, v2)
 
             return await self.holder.execute_with_retries(_send_request)
 
@@ -133,15 +147,30 @@ class ServiceClient(TelemetryProvider):
         @capture_exceptions(fatal=True)
         async def _create_lora_training_client_async():
             start_time = time.time()
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                request = types.CreateModelRequest(
-                    session_id=session_id,
+            wire_state = model_wire_state(self.holder)
+
+            async def v1():
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    request = types.CreateModelRequest(
+                        session_id=session_id,
+                        model_seq_id=model_seq_id,
+                        base_model=base_model,
+                        lora_config=lora_config,
+                        user_metadata=user_metadata,
+                    )
+                    return await client.models.create(request=request)
+
+            async def v2():
+                request = wire_codec.encode_create_model(
                     model_seq_id=model_seq_id,
                     base_model=base_model,
-                    lora_config=lora_config,
                     user_metadata=user_metadata,
+                    lora_config=lora_config,
                 )
-                future = await client.models.create(request=request)
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await wire.submit(client, "create_model", request, session_id=session_id)
+
+            future = await wire_state.negotiate(v1, v2)
             create_model_response = await _APIFuture(
                 types.CreateModelResponse,
                 self.holder,
@@ -154,6 +183,7 @@ class ServiceClient(TelemetryProvider):
             from fireworks.training.sdk._core.lib.public_interfaces.training_client import TrainingClient
 
             training_client = TrainingClient(self.holder, model_seq_id=model_seq_id, model_id=model_id)
+            training_client._wire_state = wire_state
             logger.info(f"TrainingClient initialized for model {model_id}")
             return training_client
 
@@ -464,10 +494,10 @@ class ServiceClient(TelemetryProvider):
         return self.holder.get_telemetry()
 
 
-def _get_default_headers() -> dict[str, str]:
+def _get_default_headers(*, include_env_api_key: bool = True) -> dict[str, str]:
     headers = {}
 
-    if api_key := resolve_api_key():
+    if include_env_api_key and (api_key := resolve_api_key()):
         headers["X-API-Key"] = api_key
 
     if (client_id := os.environ.get("CLOUDFLARE_ACCESS_CLIENT_ID")) and "CF-Access-Client-Id" not in headers:

@@ -106,6 +106,7 @@ def test_native_public_method_signatures_match_frozen_baseline(cls: type) -> Non
             "params": [
                 ["handle", "POSITIONAL_OR_KEYWORD", "<class 'inspect._empty'>"],
                 ["api_key", "KEYWORD_ONLY", "None"],
+                ["workload_identity", "KEYWORD_ONLY", "None"],
                 ["tokenizer", "KEYWORD_ONLY", "None"],
             ],
         }

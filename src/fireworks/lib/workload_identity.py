@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import time
 import random
+import asyncio
 import threading
 from typing import Dict, Callable, Optional, cast
 from pathlib import Path
@@ -17,11 +18,12 @@ from .._utils._sync import to_thread
 
 TOKEN_EXCHANGE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:token-exchange"
 TOKEN_EXCHANGE_PATH = "/v1/oauth/token"
-DEFAULT_TOKEN_EXCHANGE_URL = "https://api.fireworks.ai/inference/v1/oauth/token"
 _DEFAULT_API_HOST = "https://api.fireworks.ai"
+DEFAULT_TOKEN_EXCHANGE_URL = "https://api.fireworks.ai/inference/v1/oauth/token"
 DEFAULT_REFRESH_BUFFER_SECONDS = 300.0
 DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_RETRIES = 2
+DEFAULT_MIN_401_REFRESH_INTERVAL_SECONDS = 5.0
 RETRY_BASE_DELAY_SECONDS = 0.5
 MAX_RETRY_DELAY_SECONDS = 8.0
 REFRESH_JITTER_FRACTION = 0.1
@@ -37,10 +39,18 @@ _TARGET_FIELDS = ("audience", "resource", "client_id", "identity_provider_id", "
 class WorkloadIdentityError(FireworksError):
     """A subject token could not be read or exchanged for a Fireworks API key."""
 
-    def __init__(self, message: str, *, status_code: Optional[int] = None, error: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        error: Optional[str] = None,
+        retryable: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error = error
+        self.retryable = retryable or (status_code is not None and (status_code in (408, 429) or status_code >= 500))
 
 
 class SubjectTokenProvider(TypedDict):
@@ -58,6 +68,7 @@ class WorkloadIdentity(TypedDict, total=False):
     resource: str
     client_id: str
     refresh_buffer_seconds: float
+    token_exchange_url: str
 
 
 def file_token_provider(path: str | Path, *, token_type: Literal["jwt", "id"] = "jwt") -> SubjectTokenProvider:
@@ -100,23 +111,35 @@ def azure_federated_token_provider(path: str | Path | None = None) -> SubjectTok
 
 
 def token_exchange_url_for(base_url: str | httpx.URL | None) -> str:
-    """The token endpoint for `base_url`; the default host serves it under `/inference`."""
-    if base_url is None or str(base_url).rstrip("/") == _DEFAULT_API_HOST:
+    """The token endpoint for `base_url`; the default API host serves it under `/inference`."""
+    if base_url is None:
         return DEFAULT_TOKEN_EXCHANGE_URL
-    return f"{str(base_url).rstrip('/')}{TOKEN_EXCHANGE_PATH}"
+    stripped = str(base_url).rstrip("/")
+    if not stripped or stripped == _DEFAULT_API_HOST:
+        return DEFAULT_TOKEN_EXCHANGE_URL
+    return f"{stripped}{TOKEN_EXCHANGE_PATH}"
+
+
+def _current_async_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
 
 class WorkloadIdentityAuth:
     """Exchanges a workload's OIDC token for a short-lived Fireworks API key and caches it.
 
     Safe to share across threads and clients; refreshes before expiry with jitter.
+    `async_http_client` is bound to the event loop that first uses this object; pass one
+    that has not served requests on another loop, since pooled connections are loop-bound.
     """
 
     def __init__(
         self,
         *,
         workload_identity: WorkloadIdentity,
-        token_exchange_url: str,
+        token_exchange_url: str | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         http_client: httpx.Client | None = None,
         async_http_client: httpx.AsyncClient | None = None,
@@ -126,16 +149,20 @@ class WorkloadIdentityAuth:
         if token_type not in SUBJECT_TOKEN_TYPES:
             raise WorkloadIdentityError(f"Unsupported subject token type {token_type!r}; use 'jwt' or 'id'")
         self.workload_identity = workload_identity
-        self.token_exchange_url = token_exchange_url
+        self.token_exchange_url = (
+            token_exchange_url or workload_identity.get("token_exchange_url") or DEFAULT_TOKEN_EXCHANGE_URL
+        )
         self._timeout = timeout
         self._http_client = http_client
         self._async_http_client = async_http_client
         self._max_retries = max_retries
         self._lock = threading.Lock()
         self._async_lock: anyio.Lock | None = None
+        self._async_loop: asyncio.AbstractEventLoop | None = None
         self._api_key: str | None = None
         self._expires_at = 0.0
         self._refresh_at = 0.0
+        self._last_401_refresh_at = float("-inf")
 
     @override
     def __repr__(self) -> str:
@@ -155,11 +182,20 @@ class WorkloadIdentityAuth:
             except WorkloadIdentityError as e:
                 return self._cached_or_raise(e)
 
+    def _can_use_async_client(self) -> bool:
+        if self._async_http_client is None:
+            return False
+        current_loop = _current_async_loop()
+        if self._async_loop is None:
+            self._async_loop = current_loop
+            return True
+        return current_loop is self._async_loop
+
     async def get_token_async(self) -> str:
         token = self._cached(fresh=True)
         if token is not None:
             return token
-        if self._async_http_client is None:
+        if not self._can_use_async_client():
             return await to_thread(self.get_token)
         if self._async_lock is None:
             self._async_lock = anyio.Lock()
@@ -183,13 +219,74 @@ class WorkloadIdentityAuth:
             self._api_key = None
             self._expires_at = self._refresh_at = 0.0
 
+    def invalidate_if_current(self, token: str) -> None:
+        """Drop the cached key only if it still matches `token`."""
+        with self._lock:
+            if self._api_key is not None and self._api_key == token:
+                self._api_key = None
+                self._expires_at = self._refresh_at = 0.0
+
+    def refresh_after_rejection(
+        self,
+        rejected_token: str,
+        *,
+        min_interval: float = DEFAULT_MIN_401_REFRESH_INTERVAL_SECONDS,
+    ) -> str | None:
+        """Refresh after a 401, returning a new key or None when rate-limited.
+
+        If another caller already rotated past `rejected_token`, returns the
+        newer cached key without hitting the exchange endpoint. Keeps the
+        previous cached key intact if the refresh exchange fails transiently.
+        """
+        with self._lock:
+            current = self._cached(fresh=False)
+            if current is not None and current != rejected_token:
+                return current
+            now = time.monotonic()
+            if now - self._last_401_refresh_at < min_interval:
+                return None
+            previous_refresh_at, self._last_401_refresh_at = self._last_401_refresh_at, now
+            try:
+                return self._refresh()
+            except WorkloadIdentityError:
+                self._last_401_refresh_at = previous_refresh_at
+                raise
+
+    async def refresh_after_rejection_async(
+        self,
+        rejected_token: str,
+        *,
+        min_interval: float = DEFAULT_MIN_401_REFRESH_INTERVAL_SECONDS,
+    ) -> str | None:
+        """Async counterpart to `refresh_after_rejection`."""
+        current = self._cached(fresh=False)
+        if current is not None and current != rejected_token:
+            return current
+        if not self._can_use_async_client():
+            return await to_thread(self.refresh_after_rejection, rejected_token, min_interval=min_interval)
+        if self._async_lock is None:
+            self._async_lock = anyio.Lock()
+        async with self._async_lock:
+            current = self._cached(fresh=False)
+            if current is not None and current != rejected_token:
+                return current
+            now = time.monotonic()
+            if now - self._last_401_refresh_at < min_interval:
+                return None
+            previous_refresh_at, self._last_401_refresh_at = self._last_401_refresh_at, now
+            try:
+                body = await to_thread(self._request_body)
+                started = time.monotonic()
+                return self._store(await self._post_async(body), started)
+            except WorkloadIdentityError:
+                self._last_401_refresh_at = previous_refresh_at
+                raise
+
     def handle_rejection(self, response: httpx.Response) -> bool:
         """Drop the cached key a 401 rejected. Returns True if the request should retry once with a new key."""
         authorization = response.request.headers.get("authorization", "")
-        with self._lock:
-            if self._api_key is not None and authorization == f"Bearer {self._api_key}":
-                self._api_key = None
-                self._expires_at = self._refresh_at = 0.0
+        if authorization.startswith("Bearer "):
+            self.invalidate_if_current(authorization.removeprefix("Bearer "))
         retry_count: str | None = response.request.headers.get("x-stainless-retry-count")
         return retry_count == "0"
 
@@ -242,7 +339,9 @@ class WorkloadIdentityAuth:
                         response = client.post(self.token_exchange_url, json=body, timeout=self._timeout)
             except httpx.TransportError as e:
                 if attempt == self._max_retries:
-                    raise WorkloadIdentityError(f"Token exchange request failed: {type(e).__name__}") from None
+                    raise WorkloadIdentityError(
+                        f"Token exchange request failed: {type(e).__name__}", retryable=True
+                    ) from None
                 response = None
             if response is not None and (attempt == self._max_retries or not _is_retryable(response)):
                 return response
@@ -259,7 +358,9 @@ class WorkloadIdentityAuth:
                 )
             except httpx.TransportError as e:
                 if attempt == self._max_retries:
-                    raise WorkloadIdentityError(f"Token exchange request failed: {type(e).__name__}") from None
+                    raise WorkloadIdentityError(
+                        f"Token exchange request failed: {type(e).__name__}", retryable=True
+                    ) from None
                 response = None
             if response is not None and (attempt == self._max_retries or not _is_retryable(response)):
                 return response

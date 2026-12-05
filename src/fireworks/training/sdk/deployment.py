@@ -299,12 +299,14 @@ class DeploymentManager(_RestClient):
 
     def __init__(
         self,
-        api_key: str,
+        api_key: str | None = None,
         base_url: str = "https://api.fireworks.ai",
         inference_url: str | None = None,
         hotload_api_url: str | None = None,
         additional_headers: dict[str, str] | None = None,
         verify_ssl: bool | None = None,
+        *,
+        workload_identity: Any | None = None,
         **kwargs,
     ):
         if "account_id" in kwargs:
@@ -317,6 +319,7 @@ class DeploymentManager(_RestClient):
             base_url=base_url,
             additional_headers=additional_headers,
             verify_ssl=verify_ssl,
+            workload_identity=workload_identity,
         )
         self.inference_url = (inference_url or base_url).rstrip("/")
         self.hotload_api_url = hotload_api_url or base_url
@@ -343,6 +346,8 @@ class DeploymentManager(_RestClient):
         base_model: str,
         path: str | None = None,
         cmek_resource: str | None = None,
+        *,
+        resolve_credentials: bool = False,
     ) -> dict[str, str]:
         """Construct headers for hotload API requests.
 
@@ -357,6 +362,11 @@ class DeploymentManager(_RestClient):
             cmek_resource: Optional internal CMEK resource descriptor. When
                 set, the serving runtime decrypts the source URI with this
                 resource before making the snapshot visible.
+            resolve_credentials: When True and workload identity auth is active,
+                populate a real short-lived API key in ``Authorization`` and
+                ``X-Api-Key`` so headers forwarded outside this client's httpx
+                auth flow (e.g. RDMA publication requests sent to the trainer)
+                carry valid credentials.
         """
         extra: dict[str, str] = {
             "fireworks-model": base_model,
@@ -366,7 +376,11 @@ class DeploymentManager(_RestClient):
             extra[self._HOTLOAD_SOURCE_URL_HEADER] = path
         if cmek_resource:
             extra[self._HOTLOAD_CMEK_RESOURCE_HEADER] = cmek_resource
-        return self._headers(Authorization=f"Bearer {self.api_key}", **extra)
+        if resolve_credentials and self._workload_identity_auth is not None:
+            token = self._workload_identity_auth.get_token()
+            extra["X-Api-Key"] = token
+            return self._headers(Authorization=f"Bearer {token}", **extra)
+        return self._headers(Authorization=self._bearer_auth_header(), **extra)
 
     # -- Deployment CRUD -------------------------------------------------------
 
@@ -1123,7 +1137,7 @@ class DeploymentManager(_RestClient):
     def _probe_inference(self, model: str) -> bool:
         """Silent single-shot probe: returns True if deployment responds HTTP 200."""
         url = f"{self.inference_url}/inference/v1/completions"
-        headers = self._headers(Authorization=f"Bearer {self.api_key}")
+        headers = self._headers(Authorization=self._bearer_auth_header())
         payload = {
             "model": model,
             "prompt": [1, 2],
@@ -1152,7 +1166,7 @@ class DeploymentManager(_RestClient):
         completions_url = f"{self.inference_url}/inference/v1/completions"
         verify = _should_verify_ssl(self.inference_url)
 
-        headers = self._headers(Authorization=f"Bearer {self.api_key}")
+        headers = self._headers(Authorization=self._bearer_auth_header())
         payload = {
             "model": model,
             "prompt": [1, 2],

@@ -36,6 +36,7 @@ from fireworks.training.sdk._core.lib.public_interfaces.api_future import APIFut
 if TYPE_CHECKING:
     from fireworks.training.sdk._core.lib.internal_client_holder import InternalClientHolder
 
+from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
 from fireworks.training.sdk._core.proto.response_conv import PROTO_SUPPORTED_TYPES, deserialize_proto_response
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ U = TypeVar("U")
 _UNCOMPUTED = object()
 _RETRIEVE_FUTURE_HEADER_TIMEOUT_SECONDS = 45.0
 _RETRIEVE_FUTURE_BODY_IDLE_TIMEOUT_SECONDS = 45.0
+_CHECKPOINT_LOADING_LOG_INTERVAL_SECONDS = 60.0
 _DIAGNOSTIC_HEADERS = frozenset(
     {
         "content-type",
@@ -92,6 +94,14 @@ class _SuccessProto:
 
 
 @dataclass
+class _SuccessV2:
+    """A done Training API v2 future and the response headers that name its IDs."""
+
+    response: wire_pb.FutureResponse
+    headers: httpx.Headers
+
+
+@dataclass
 class _SuccessJson:
     result_dict: dict[str, Any]
 
@@ -114,7 +124,7 @@ class _Failed:
     _fireworks_training_error_source: _FireworksTrainingErrorSource | None = None
 
 
-_Outcome = _SuccessProto | _SuccessJson | _TryAgain | _MetadataOnly | _Failed
+_Outcome = _SuccessProto | _SuccessV2 | _SuccessJson | _TryAgain | _MetadataOnly | _Failed
 
 
 @dataclass
@@ -435,6 +445,8 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
         raise TimeoutError(f"Timeout of {timeout} seconds reached while waiting for result of {self.request_id=}")
 
     async def _fetch_via_rest(self, state: _LoopState, iteration: int) -> _Outcome | _TransportError:
+        if isinstance(self.untyped_future, wire.V2Future):
+            return await self._fetch_via_v2(self.untyped_future, state, iteration)
         headers = {
             "X-Tinker-Request-Iteration": str(iteration),
             "X-Tinker-Request-Type": self.request_type,
@@ -535,6 +547,97 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
             return failed
         return _SuccessJson(result_dict=result_dict)
 
+    async def _fetch_via_v2(
+        self, future: wire.V2Future, state: _LoopState, iteration: int
+    ) -> _Outcome | _TransportError:
+        """Poll ``POST /api/v2/retrieve_future`` with the v1 retry and timeout rules."""
+        headers = {
+            "X-Tinker-Request-Iteration": str(iteration),
+            "X-Tinker-Request-Type": self.request_type,
+        }
+        if iteration == 0:
+            headers["X-Tinker-Create-Promise-Roundtrip-Time"] = str(self.request_queue_roundtrip_time)
+        try:
+            with self.holder.aclient(ClientConnectionPoolType.RETRIEVE_PROMISE) as client:
+                response, response_headers = await wire.retrieve_future(
+                    client,
+                    future.request_id,
+                    allow_metadata_only=state.allow_metadata_only,
+                    headers=headers,
+                    header_timeout=_RETRIEVE_FUTURE_HEADER_TIMEOUT_SECONDS,
+                    body_idle_timeout=_RETRIEVE_FUTURE_BODY_IDLE_TIMEOUT_SECONDS,
+                )
+        except core.APIStatusError as exc:
+            return _rest_status_error_to_transport_error(
+                exc,
+                supervised_retry=getattr(self.holder, "_fireworks_serverless_supervised_409_retry", False) is True,
+            )
+        except core.APIConnectionError as exc:
+            return _TransportError(
+                kind=_TransportErrorKind.RETRY_WITH_BACKOFF,
+                status_code=0,
+                detail=str(exc),
+                exception=exc,
+                event_name="connection_error",
+            )
+        except (asyncio.TimeoutError, httpx.TransportError) as exc:
+            return _TransportError(
+                kind=_TransportErrorKind.RETRY_WITH_BACKOFF,
+                status_code=0,
+                detail=(
+                    "Timed out or lost the connection while retrieving future "
+                    f"{self.request_id}: {type(exc).__name__}: {exc}"
+                ),
+                exception=exc,
+                event_name="connection_error",
+            )
+
+        future_state = wire.future_state(response, response_headers)
+        if future_state == "pending":
+            pending = response.pending
+            if pending.progress:
+                # How far the trainer's checkpoint or weights I/O for this call has come (a save, an export or a
+                # load). A trainer without it sends a load's message alone.
+                self._log_progress(pending.progress)
+            elif pending.checkpoint_loading:
+                self._log_checkpoint_loading(pending.message)
+            if pending.checkpoint_loading:
+                return _TryAgain(queue_state=QueueState.ACTIVE)
+            if pending.message:
+                return _TryAgain(queue_state=QueueState.UNKNOWN, queue_state_reason=pending.message)
+            return _TryAgain(queue_state=QueueState.ACTIVE)
+        if future_state == "metadata":
+            return _MetadataOnly(payload_size=response.metadata.response_payload_size)
+        wire.check_future_operation(future.operation, response, response_headers)
+        if future_state == "error":
+            error = response.error
+            error_category = RequestErrorCategory.Unknown
+            with contextlib.suppress(ValueError):
+                error_category = RequestErrorCategory((wire.error_category(error, response_headers) or "").lower())
+            failed = _Failed(error_message=error.message, error_category=error_category)
+            source = wire.error_source(error, response_headers)
+            if source is not None:
+                failed._fireworks_training_error_source = source
+            return failed
+        return _SuccessV2(response=response, headers=response_headers)
+
+    def _log_checkpoint_loading(self, message: str) -> None:
+        if self._pending_log_due():
+            detail = f": {message}" if message else ""
+            logger.info("%s %s is waiting for a checkpoint to load%s", self.request_type, self.request_id, detail)
+
+    def _log_progress(self, progress: str) -> None:
+        if self._pending_log_due():
+            logger.info("%s %s is in progress: %s", self.request_type, self.request_id, progress)
+
+    def _pending_log_due(self) -> bool:
+        now = time.monotonic()
+        last = getattr(self, "_checkpoint_loading_logged_at", None)
+        if last is not None and now - last < _CHECKPOINT_LOADING_LOG_INTERVAL_SECONDS:
+            return False
+        self._checkpoint_loading_logged_at = now
+        return True
+
     async def _handle_outcome(
         self,
         outcome: _Outcome,
@@ -592,6 +695,29 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
             )
             _attach_training_error_source(exc, outcome._fireworks_training_error_source)
             raise exc
+        if isinstance(outcome, _SuccessV2):
+            try:
+                self._cached_result = wire_codec.decode_future_result(outcome.response, self.model_cls, outcome.headers)
+                return cast(T, self._cached_result)
+            except Exception as e:
+                if telemetry := self.get_telemetry():
+                    telemetry.log(
+                        "APIFuture.result_async.proto_deserialization_error",
+                        event_data={
+                            "request_id": self.request_id,
+                            "request_type": self.request_type,
+                            "exception": str(e),
+                            "exception_type": type(e).__name__,
+                            "outcome": outcome.response.WhichOneof("outcome"),
+                            "model_cls": str(self.model_cls),
+                            "iteration": iteration,
+                            "elapsed_time": time.time() - start_time,
+                        },
+                        severity="ERROR",
+                    )
+                raise ValueError(
+                    f"Proto deserialization failed: {e} for {self.request_id=} and expected type {self.model_cls=}"
+                ) from e
         if isinstance(outcome, _SuccessProto):
             try:
                 self._cached_result = deserialize_proto_response(outcome.proto_bytes, self.model_cls)

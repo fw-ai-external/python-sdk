@@ -39,7 +39,7 @@ import numpy as np
 from pydantic import Field, BaseModel, StrictBool, field_validator, model_validator
 
 from fireworks.training.sdk import types
-from fireworks.training.sdk._core import APIStatusError, SamplingClient
+from fireworks.training.sdk._core import TrainingError, APIStatusError, SamplingClient
 from fireworks.training.sdk._core._compat import model_dump as _training_model_dump
 from fireworks.training.sdk.kimi_k2_identity import get_k2_profile
 from fireworks.training.sdk.tokenizer_identity import (
@@ -51,9 +51,16 @@ from fireworks.training.sdk.tokenizer_identity import (
     is_standard_tokenizer_model_name,
     requires_code_free_tokenizer_loading,
 )
+from fireworks.training.sdk._core.lib._auth_token_provider import (
+    extract_workload_identity_auth,
+    resolve_workload_identity_auth,
+)
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
+
+    from fireworks.lib.workload_identity import WorkloadIdentity, WorkloadIdentityAuth
+from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
 from fireworks.training.sdk._comms import Comms, comms_context
 from fireworks.training.sdk.routing import RoutingReferences, RoutingMatrixFormat
 from fireworks.training.sdk.decision import SamplerCheckpointMetadata
@@ -67,6 +74,7 @@ from fireworks.training.sdk.deployment import (
     DeploymentManager,
     DeploymentSampler,
 )
+from fireworks.training.sdk._wire.codec import V2UnsupportedError
 from fireworks.training.sdk.concurrency import FixedConcurrencyController, SamplingConcurrencyController
 from fireworks.training.sdk._rest_client import _RestClient
 from fireworks.training.sdk._core._client import resolve_training_base_url
@@ -80,6 +88,7 @@ from fireworks.training.sdk._snapshot_chain import (
     normalize_checkpoint_type,
     resolve_next_checkpoint_type,
 )
+from fireworks.training.sdk._wire.negotiation import model_wire_state
 from fireworks.training.sdk._core.lib.telemetry import Telemetry
 from fireworks.training.sdk.sampling_observability import clean_context
 from fireworks.training.sdk._core.lib._pydantic_conv import to_pydantic_input
@@ -105,6 +114,8 @@ class LoadAdapterResponse(BaseModel):
 
     model_id: str
     adapter_path: Optional[str] = None
+    adapter_ref: Optional[str] = None
+    lora_rank: Optional[int] = None
     type: Literal["load_adapter"] = "load_adapter"
 
     model_config = {"protected_namespaces": ()}
@@ -297,19 +308,28 @@ class _SamplingClientPickleState:
 
 
 def _unpickle_firetitan_sampling_client(
-    state: _SamplingClientPickleState, tokenizer: Any | None = None
+    state: _SamplingClientPickleState,
+    tokenizer: Any | None = None,
+    *,
+    workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
 ) -> "FiretitanSamplingClient":
     """Rebuild a ``FiretitanSamplingClient`` from a pickle or sampler handle."""
-    api_key = state.api_key or _fireworks_api_key(None)
-    if not api_key:
-        raise RuntimeError(
-            "This sampler handle carries no credentials: set FIREWORKS_API_KEY or pass api_key= "
-            "to FiretitanSamplingClient.from_sampler_handle."
-        )
+    if workload_identity is not None:
+        if state.api_key is not None:
+            raise TrainingError("The api_key and workload_identity client options are mutually exclusive")
+        api_key: str | None = None
+    else:
+        api_key = state.api_key or _fireworks_api_key(None)
+        if not api_key:
+            raise RuntimeError(
+                "This sampler handle carries no credentials: set FIREWORKS_API_KEY, pass api_key=, "
+                "or pass workload_identity= to FiretitanSamplingClient.from_sampler_handle."
+            )
     client = FiretitanSamplingClient.create(
         inference_url=state.inference_url,
         model=state.model,
         api_key=api_key,
+        workload_identity=workload_identity,
         tokenizer=tokenizer,
         additional_headers=state.additional_headers,
         concurrency_controller=(
@@ -363,7 +383,8 @@ class FiretitanSamplingClient(SamplingClient):
         *,
         inference_url: str,
         model: str,
-        api_key: str,
+        api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
         tokenizer: PreTrainedTokenizerBase | None = None,
         concurrency_controller: SamplingConcurrencyController | None = None,
         additional_headers: dict[str, str] | None = None,
@@ -374,6 +395,7 @@ class FiretitanSamplingClient(SamplingClient):
             inference_url=inference_url,
             model=model,
             api_key=api_key,
+            workload_identity=workload_identity,
             tokenizer=tokenizer,
             concurrency_controller=concurrency_controller,
             additional_headers=additional_headers,
@@ -400,7 +422,7 @@ class FiretitanSamplingClient(SamplingClient):
             r3_binding_required=bool(getattr(sampler, "_r3_binding_required", False)),
             fixed_concurrency=fixed_concurrency,
             backend_managed_concurrency=controller is None,
-            api_key=sampler.api_key,
+            api_key=None if extract_workload_identity_auth(sampler) is not None else sampler.api_key,
         )
 
     def __reduce__(self):
@@ -413,7 +435,20 @@ class FiretitanSamplingClient(SamplingClient):
         the client, so it must be picklable (HuggingFace tokenizers are). Use
         ``get_sampler_handle`` to hand a sampler to another process without
         credentials.
+
+        Workload-identity-authenticated clients cannot be pickled directly
+        because subject token providers are not serialized across processes;
+        pass ``get_sampler_handle()`` and call
+        ``FiretitanSamplingClient.from_sampler_handle(handle, workload_identity=...)``
+        in the worker instead.
         """
+        if extract_workload_identity_auth(self.deployment_sampler) is not None:
+            raise TypeError(
+                "Cannot pickle a workload-identity-authenticated FiretitanSamplingClient because "
+                "subject token providers are not serialized across processes. Pass "
+                "get_sampler_handle() to the worker and call "
+                "FiretitanSamplingClient.from_sampler_handle(handle, workload_identity=...)."
+            )
         return (_unpickle_firetitan_sampling_client, (self._pickle_state(), self.deployment_sampler.tokenizer))
 
     def get_sampler_handle(self) -> str:
@@ -422,8 +457,8 @@ class FiretitanSamplingClient(SamplingClient):
         A pickle-free alternative for passing the sampler to another process:
         ``FiretitanSamplingClient.from_sampler_handle`` creates a client for the
         same sampler that authenticates with that process's credentials. The
-        handle drops the API key and credential-like headers, and does not carry
-        the tokenizer.
+        handle drops the API key, workload identity provider, and
+        credential-like headers, and does not carry the tokenizer.
         """
         state = self._pickle_state()
         headers = {key: value for key, value in state.additional_headers.items() if not _is_credential_header(key)}
@@ -436,20 +471,30 @@ class FiretitanSamplingClient(SamplingClient):
 
     @staticmethod
     def from_sampler_handle(
-        handle: str, *, api_key: str | None = None, tokenizer: Any | None = None
+        handle: str,
+        *,
+        api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
+        tokenizer: Any | None = None,
     ) -> "FiretitanSamplingClient":
         """Create a client for the sampler behind ``handle``.
 
-        Authenticates with ``api_key``, or ``FIREWORKS_API_KEY`` from this
-        process's environment.
+        Authenticates with ``workload_identity``, ``api_key``, or
+        ``FIREWORKS_API_KEY`` from this process's environment.
         """
+        if api_key is not None and workload_identity is not None:
+            raise TrainingError("The api_key and workload_identity client options are mutually exclusive")
         fields_ = json.loads(base64.urlsafe_b64decode(handle))
         state = _SamplingClientPickleState(**{**fields_, "api_key": api_key})
         # Credential headers were dropped when the handle was built; the
         # receiving process supplies its own from its environment (e.g.
         # Cloudflare Access), without overriding carried headers.
         state = replace(state, additional_headers=_serverless_caller_headers(state.additional_headers))
-        return _unpickle_firetitan_sampling_client(state, tokenizer)
+        return _unpickle_firetitan_sampling_client(
+            state,
+            tokenizer,
+            workload_identity=workload_identity,
+        )
 
     @staticmethod
     def _training_types():
@@ -934,6 +979,12 @@ class _ImmediateAPIFuture(APIFuture[T]):
         return self.result_async().__await__()
 
 
+_EMBEDDING_OUTPUTS_UNSUPPORTED = (
+    "Embedding, projection and contrastive outputs are not supported by this trainer; "
+    "it returns logprobs only (forward, forward_backward, forward_backward_custom with output='logprobs')"
+)
+
+
 def _reject_checkpoint_ttl(ttl_seconds: int | None) -> None:
     if ttl_seconds is not None:
         raise NotImplementedError(
@@ -1090,18 +1141,35 @@ def _create_base_only_training_client(
     session_id = holder.get_session_id()
     model_seq_id = holder.get_training_client_id()
 
+    wire_state = model_wire_state(holder)
+
     async def _create():
         start = time.time()
-        with holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-            future = await client.models.create(
-                request=_BaseOnlyCreateModelRequest(
-                    session_id=session_id,
-                    model_seq_id=model_seq_id,
-                    base_model=base_model,
-                    base_only=True,
-                    user_metadata=user_metadata,
-                ),
+
+        async def v1():
+            with holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                return await client.models.create(
+                    request=_BaseOnlyCreateModelRequest(
+                        session_id=session_id,
+                        model_seq_id=model_seq_id,
+                        base_model=base_model,
+                        base_only=True,
+                        user_metadata=user_metadata,
+                    ),
+                )
+
+        async def v2():
+            request = wire_codec.encode_create_model(
+                model_seq_id=model_seq_id,
+                base_model=base_model,
+                user_metadata=user_metadata,
+                lora_config=None,
+                base_only=True,
             )
+            with holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                return await wire.submit(client, "create_model", request, session_id=session_id)
+
+        future = await wire_state.negotiate(v1, v2)
         return await _APIFuture(
             _CreateModelResponse,
             holder,
@@ -1116,7 +1184,7 @@ def _create_base_only_training_client(
     logger.info("Created base-only model %s (reference)", model_id)
     # Base-only reference models are not run-scoped (model_id is a base id), so
     # they have no run_name; the owning session lives on the service client.
-    return FiretitanTrainingClient(
+    training_client = FiretitanTrainingClient(
         holder=holder,
         model_seq_id=model_seq_id,
         model_id=model_id,
@@ -1133,6 +1201,8 @@ def _create_base_only_training_client(
         supports_policy_importance_sampling=getattr(response, "supports_policy_importance_sampling", None),
         supports_policy_diagnostics=getattr(response, "supports_policy_diagnostics", None),
     )
+    training_client._wire_state = wire_state
+    return training_client
 
 
 def _fireworks_api_key(api_key: str | None) -> str | None:
@@ -1634,8 +1704,12 @@ class FiretitanTrainingClient(TrainingClient):
                     return_exceptions=True,
                 )
             start = time.time()
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                future = await client.models.unload(request=types.UnloadModelRequest(model_id=model_id))
+
+            async def v1():
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await client.models.unload(request=types.UnloadModelRequest(model_id=model_id))
+
+            future = await self._submit_on_wire(v1, "unload_model", wire_pb.UnloadModelRequest)
             return await _APIFuture(
                 types.UnloadModelResponse,
                 self.holder,
@@ -2001,18 +2075,41 @@ class FiretitanTrainingClient(TrainingClient):
         loss_fn: types.LossFnType,
         loss_fn_config: dict[str, float | str | bool] | None,
     ):
-        request = types.ForwardRequest(
-            forward_input=types.ForwardBackwardInput(
-                data=data,
-                loss_fn=loss_fn,
-                loss_fn_config=loss_fn_config,
+        async def v1():
+            request = types.ForwardRequest(
+                forward_input=types.ForwardBackwardInput(
+                    data=data,
+                    loss_fn=loss_fn,
+                    loss_fn_config=loss_fn_config,
+                ),
+                model_id=self._guaranteed_model_id(),
+                seq_id=request_id + 1,
+            )
+            with comms_context(self.comms), self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                kwargs = {"extra_body": self._comms_request_body()} if self.comms == "v2" else {}
+                return await client.training.forward(request=request, **kwargs)
+
+        return await self._submit_on_wire(
+            v1,
+            "forward",
+            lambda: wire_codec.encode_training_request(
+                seq_id=request_id + 1, data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config
             ),
-            model_id=self._guaranteed_model_id(),
-            seq_id=request_id + 1,
         )
-        with comms_context(self.comms), self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-            kwargs = {"extra_body": self._comms_request_body()} if self.comms == "v2" else {}
-            return await client.training.forward(request=request, **kwargs)
+
+    def _check_wire_inputs(
+        self,
+        data: list[types.Datum],
+        loss_fn: str,
+        loss_fn_config: Mapping[str, Any] | None,
+    ) -> None:
+        """Reject inputs the trainer's wire cannot carry. Call before reserving a sequence ID: a reserved
+        ID that is never sent fails every later call on this model. ``loss_fn`` is not checked here (the
+        trainer knows which losses it serves); callers that reserve their own IDs pass it all the same."""
+        if self.wire == "v2":
+            wire_codec.check_training_data(data)
+            wire_codec.check_loss_fn_config(loss_fn_config)
+        wire_codec.check_finite_inputs(data)
 
     @_admit_call
     def forward(
@@ -2039,6 +2136,7 @@ class FiretitanTrainingClient(TrainingClient):
             )
 
         self._validate_replay_references(data)
+        self._check_wire_inputs(data, loss_fn, loss_fn_config)
 
         requests = self._chunked_requests(data)
 
@@ -2064,18 +2162,27 @@ class FiretitanTrainingClient(TrainingClient):
         loss_fn: types.LossFnType,
         loss_fn_config: dict[str, float | str | bool] | None,
     ) -> Any:
-        request = types.ForwardBackwardRequest(
-            forward_backward_input=types.ForwardBackwardInput(
-                data=data,
-                loss_fn=loss_fn,
-                loss_fn_config=loss_fn_config,
+        async def v1():
+            request = types.ForwardBackwardRequest(
+                forward_backward_input=types.ForwardBackwardInput(
+                    data=data,
+                    loss_fn=loss_fn,
+                    loss_fn_config=loss_fn_config,
+                ),
+                model_id=self._guaranteed_model_id(),
+                seq_id=request_id + 1,
+            )
+            with comms_context(self.comms), self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                kwargs = {"extra_body": self._comms_request_body()} if self.comms == "v2" else {}
+                return await client.training.forward_backward(request=request, **kwargs)
+
+        return await self._submit_on_wire(
+            v1,
+            "forward_backward",
+            lambda: wire_codec.encode_training_request(
+                seq_id=request_id + 1, data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config
             ),
-            model_id=self._guaranteed_model_id(),
-            seq_id=request_id + 1,
         )
-        with comms_context(self.comms), self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-            kwargs = {"extra_body": self._comms_request_body()} if self.comms == "v2" else {}
-            return await client.training.forward_backward(request=request, **kwargs)
 
     @_admit_call
     def optim_step(
@@ -2124,23 +2231,36 @@ class FiretitanTrainingClient(TrainingClient):
         grad_norm_metrics_value = _grad_norm_metrics_mode_value(emit_grad_norm_metrics)
         if grad_norm_metrics_value is not None:
             adam_params = adam_params.model_copy(update={"emit_grad_norm_metrics": grad_norm_metrics_value})
+        # Before reserving: a NaN or infinity never reaches the trainer on either wire.
+        wire_codec.check_finite_adam_params(adam_params)
         request_id = self._get_request_id()
 
         async def _optim_step_async():
             start = time.time()
 
             async def _send():
-                request = types.OptimStepRequest(
-                    adam_params=adam_params if isinstance(adam_params, types.AdamParams) else None,
-                    optimizer_params=adam_params if isinstance(adam_params, types.DimuonParams) else None,
-                    model_id=self._guaranteed_model_id(),
-                    seq_id=request_id + 1,
-                )
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.training.optim_step(
-                        request=request,
-                        extra_body=extra_body,
+                async def v1():
+                    request = types.OptimStepRequest(
+                        adam_params=adam_params if isinstance(adam_params, types.AdamParams) else None,
+                        optimizer_params=adam_params if isinstance(adam_params, types.DimuonParams) else None,
+                        model_id=self._guaranteed_model_id(),
+                        seq_id=request_id + 1,
                     )
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.training.optim_step(
+                            request=request,
+                            extra_body=extra_body,
+                        )
+
+                return await self._submit_on_wire(
+                    v1,
+                    "optim_step",
+                    lambda: wire_codec.encode_optim_step(
+                        seq_id=request_id + 1,
+                        optim_params=adam_params,
+                        grad_accumulation_normalization=normalization_value,
+                    ),
+                )
 
             async with self._take_turn(request_id):
                 future = await self.holder.execute_with_retries(_send)
@@ -2189,6 +2309,7 @@ class FiretitanTrainingClient(TrainingClient):
                 "Use the JSON forward_backward path."
             )
         self._validate_replay_references(data)
+        self._check_wire_inputs(data, loss_fn, loss_fn_config)
         if self._can_run_firetitan_chunked_requests():
             requests = self._chunked_requests(data)
 
@@ -2233,16 +2354,20 @@ class FiretitanTrainingClient(TrainingClient):
             model_id=self._guaranteed_model_id(),
             seq_id=request_id + 1,
         )
-        with comms_context(self.comms):
-            # Normalize the request before merging endpoint-specific JSON fields.
-            fwd_input_dict = _serialize_input_for_extra_body(fwd_input)
-            fwd_input_dict["loss_fn_config"] = {"output": output, "pooling": pooling}
-            extra_body = {**self._comms_request_body(), "forward_input": fwd_input_dict}
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                return await client.training.forward(
-                    request=request,
-                    extra_body=extra_body,
-                )
+
+        async def v1():
+            with comms_context(self.comms):
+                # Normalize the request before merging endpoint-specific JSON fields.
+                fwd_input_dict = _serialize_input_for_extra_body(fwd_input)
+                fwd_input_dict["loss_fn_config"] = {"output": output, "pooling": pooling}
+                extra_body = {**self._comms_request_body(), "forward_input": fwd_input_dict}
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await client.training.forward(
+                        request=request,
+                        extra_body=extra_body,
+                    )
+
+        return await self._trainer_wire().call_v1_only(v1, _EMBEDDING_OUTPUTS_UNSUPPORTED)
 
     async def _send_single_forward_backward_embedding_request(
         self,
@@ -2261,16 +2386,25 @@ class FiretitanTrainingClient(TrainingClient):
             model_id=self._guaranteed_model_id(),
             seq_id=request_id + 1,
         )
-        with comms_context(self.comms):
-            # Normalize the request before merging endpoint-specific JSON fields.
-            fb_input_dict = _serialize_input_for_extra_body(fb_input)
-            fb_input_dict["loss_fn_config"] = {"output": output, "pooling": pooling}
-            extra_body = {**self._comms_request_body(), "forward_backward_input": fb_input_dict}
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                return await client.training.forward_backward(
-                    request=request,
-                    extra_body=extra_body,
-                )
+
+        async def v1():
+            with comms_context(self.comms):
+                # Normalize the request before merging endpoint-specific JSON fields.
+                fb_input_dict = _serialize_input_for_extra_body(fb_input)
+                fb_input_dict["loss_fn_config"] = {"output": output, "pooling": pooling}
+                extra_body = {**self._comms_request_body(), "forward_backward_input": fb_input_dict}
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await client.training.forward_backward(
+                        request=request,
+                        extra_body=extra_body,
+                    )
+
+        return await self._trainer_wire().call_v1_only(v1, _EMBEDDING_OUTPUTS_UNSUPPORTED)
+
+    def _reject_embedding_outputs_on_v2(self) -> None:
+        # Before any sequence ID is reserved: a v2 trainer returns logprobs only.
+        if self.wire == "v2":
+            raise V2UnsupportedError(_EMBEDDING_OUTPUTS_UNSUPPORTED)
 
     @_admit_call
     def _build_embedding_requests(
@@ -2298,6 +2432,7 @@ class FiretitanTrainingClient(TrainingClient):
         pooling: Literal["mean", "last"],
         output: Literal["embedding", "projection", "cos_similarity_matrix"] = "embedding",
     ) -> APIFuture[types.ForwardBackwardOutput]:
+        self._reject_embedding_outputs_on_v2()
         requests = self._build_embedding_requests(data, output)
 
         async def _forward_embedding_async():
@@ -2330,6 +2465,7 @@ class FiretitanTrainingClient(TrainingClient):
         pooling: Literal["mean", "last"],
         output: Literal["embedding", "projection", "cos_similarity_matrix"] = "embedding",
     ) -> APIFuture[types.ForwardBackwardOutput]:
+        self._reject_embedding_outputs_on_v2()
         requests = self._build_embedding_requests(data, output)
 
         async def _forward_backward_embedding_async():
@@ -2677,6 +2813,7 @@ class FiretitanTrainingClient(TrainingClient):
             )
         if num_extra_negatives < 0:
             raise ValueError(f"num_extra_negatives must be >= 0, got {num_extra_negatives}")
+        self._reject_embedding_outputs_on_v2()
 
         request_id = self._get_request_id()
         loss_fn_config = {
@@ -2698,16 +2835,20 @@ class FiretitanTrainingClient(TrainingClient):
                 model_id=self._guaranteed_model_id(),
                 seq_id=request_id + 1,
             )
-            with comms_context(self.comms):
-                # Normalize the request before merging endpoint-specific JSON fields.
-                fb_input_dict = _serialize_input_for_extra_body(fb_input)
-                fb_input_dict["loss_fn_config"] = loss_fn_config
-                extra_body = {**self._comms_request_body(), "forward_backward_input": fb_input_dict}
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.training.forward_backward(
-                        request=request,
-                        extra_body=extra_body,
-                    )
+
+            async def v1():
+                with comms_context(self.comms):
+                    # Normalize the request before merging endpoint-specific JSON fields.
+                    fb_input_dict = _serialize_input_for_extra_body(fb_input)
+                    fb_input_dict["loss_fn_config"] = loss_fn_config
+                    extra_body = {**self._comms_request_body(), "forward_backward_input": fb_input_dict}
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.training.forward_backward(
+                            request=request,
+                            extra_body=extra_body,
+                        )
+
+            return await self._trainer_wire().call_v1_only(v1, _EMBEDDING_OUTPUTS_UNSUPPORTED)
 
         start = time.time()
         async with self._take_turn(request_id):
@@ -2754,12 +2895,20 @@ class FiretitanTrainingClient(TrainingClient):
         """
 
         async def _list():
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                resp = await client.get(
-                    "/api/v1/list_checkpoints",
-                    cast_to=dict,
-                )
-                return resp
+            async def v1():
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    resp = await client.get(
+                        "/api/v1/list_checkpoints",
+                        cast_to=dict,
+                    )
+                    return resp
+
+            async def v2():
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    response, _ = await wire.call(client, "list_checkpoints", None, wire_pb.CheckpointList)
+                return {"checkpoints": wire_codec.decode_checkpoint_list(response)}
+
+            return await self._trainer_wire().call(v1, v2)
 
         future = self._submit_operation(_list())
         try:
@@ -2843,8 +2992,17 @@ class FiretitanTrainingClient(TrainingClient):
                     start = time.time()
 
                     async def _send():
-                        with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                            return await client.post("/api/v1/weight_sync", body=body, cast_to=types.UntypedAPIFuture)
+                        async def v1():
+                            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                                return await client.post(
+                                    "/api/v1/weight_sync", body=body, cast_to=types.UntypedAPIFuture
+                                )
+
+                        return await self._submit_on_wire(
+                            v1,
+                            "weight_sync",
+                            lambda: wire_codec.encode_weight_sync(seq_id=request_id + 1, publication=body),
+                        )
 
                     try:
                         future = await self.holder.execute_with_retries(_send)
@@ -2997,8 +3155,22 @@ class FiretitanTrainingClient(TrainingClient):
         start = time.time()
 
         async def _send():
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                return await client.weights.save_for_sampler(request=request, extra_body=extra_body)
+            async def v1():
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await client.weights.save_for_sampler(request=request, extra_body=extra_body)
+
+            def encode() -> Any:
+                return wire_codec.encode_save_weights_for_sampler(
+                    seq_id=request_id + 1,
+                    path=actual_name,
+                    ttl_seconds=ttl_seconds,
+                    checkpoint_type=resolved_checkpoint_type,
+                    export_precision=resolved_export_precision,
+                    export_rounding=resolved_export_rounding,
+                    metadata=metadata,
+                )
+
+            return await self._submit_on_wire(v1, "save_weights_for_sampler", encode)
 
         async with self._take_turn(request_id) if take_turn else nullcontext():
             future = await self.holder.execute_with_retries(_send)
@@ -3333,12 +3505,19 @@ class FiretitanTrainingClient(TrainingClient):
             }
 
             async def _send():
-                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.post(
-                        "/api/v1/load_adapter",
-                        body=body,
-                        cast_to=types.UntypedAPIFuture,
-                    )
+                async def v1():
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        return await client.post(
+                            "/api/v1/load_adapter",
+                            body=body,
+                            cast_to=types.UntypedAPIFuture,
+                        )
+
+                return await self._submit_on_wire(
+                    v1,
+                    "load_adapter",
+                    lambda: wire_codec.encode_load_adapter(seq_id=request_id + 1, adapter_path=adapter_path),
+                )
 
             async with self._take_turn(request_id):
                 future = await self.holder.execute_with_retries(_send)
@@ -3374,17 +3553,23 @@ class FiretitanServiceClient(ServiceClient):
     """
 
     def __init__(
-        self, *args: Any, api_key: str | None = None, release_channel: str | None = None, **kwargs: Any
+        self,
+        *args: Any,
+        api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
+        release_channel: str | None = None,
+        **kwargs: Any,
     ) -> None:
         if release_channel is not None and not isinstance(release_channel, str):
             raise ValueError("release_channel must be a string or None")
+        if api_key is not None and workload_identity is not None:
+            raise TrainingError("The api_key and workload_identity client options are mutually exclusive")
         project_id = kwargs.get("project_id", args[1] if len(args) > 1 else None)
         if project_id is not None:
             raise NotImplementedError(
                 "Fireworks training does not support Tinker project assignment. "
                 "Use Fireworks account and trainer identifiers."
             )
-        api_key = _fireworks_api_key(api_key)
         self._managed_config = kwargs.pop("managed_config", None)
         managed_base_url = kwargs.pop("managed_base_url", None)
         constructor_base_url = kwargs.get("base_url")
@@ -3399,7 +3584,22 @@ class FiretitanServiceClient(ServiceClient):
         self._managed_handle: Any | None = None
         self._managed_lifecycle_lock = threading.RLock()
         self._service_closed = False
-        self._fireworks_api_key = api_key if api_key and not api_key.startswith("tml-") else None
+        self._workload_identity_auth: WorkloadIdentityAuth | None = None
+        if workload_identity is not None:
+            self._fireworks_api_key: str | None = None
+            wif_base_url = (
+                constructor_base_url or self._managed_base_url
+                if self._managed_config is not None or managed_base_url is not None
+                else str(resolve_training_base_url(constructor_base_url))
+            )
+            self._workload_identity_auth = resolve_workload_identity_auth(
+                workload_identity,
+                base_url=wif_base_url,
+            )
+            api_key = None
+        else:
+            api_key = _fireworks_api_key(api_key)
+            self._fireworks_api_key = api_key if api_key and not api_key.startswith("tml-") else None
         self._created_training_configs: set[_TrainingKey] = set()
         self._training_clients: list[FiretitanTrainingClient] = []
         self._created_base_model = False
@@ -3434,6 +3634,15 @@ class FiretitanServiceClient(ServiceClient):
                     headers[TRAINING_RELEASE_CHANNEL_HEADER] = release_channel
                 kwargs["default_headers"] = headers
         self._serverless_caller_headers = _serverless_caller_headers(kwargs.get("default_headers"))
+        if self._workload_identity_auth is not None:
+            kwargs.setdefault("_client_config", dict(FIRETITAN_TINKER_CLIENT_CONFIG))
+            super().__init__(
+                *args,
+                api_key=None,
+                workload_identity=self._workload_identity_auth,
+                **kwargs,
+            )
+            return
         if self._fireworks_api_key is not None:
             headers = dict(kwargs.pop("default_headers", None) or {})
             headers.setdefault("X-API-Key", self._fireworks_api_key)
@@ -3579,13 +3788,13 @@ class FiretitanServiceClient(ServiceClient):
             metrics[str(key)] = number
         if not metrics:
             return
-        if not self._fireworks_api_key:
+        if not self._fireworks_api_key and getattr(self, "_workload_identity_auth", None) is None:
             raise RuntimeError("Cannot report training metrics without a Fireworks API key")
         # lazy: fireworks_client imports the service client
         from fireworks.training.sdk.fireworks_client import FireworksClient
 
         with FireworksClient(
-            api_key=self._fireworks_api_key,
+            **self._rest_auth_kwargs("reporting training metrics"),
             base_url=_fireworks_api_root_url(getattr(self, "_managed_base_url", None)),
             additional_headers=getattr(self, "_managed_additional_headers", None),
         ) as fw_client:
@@ -3616,14 +3825,14 @@ class FiretitanServiceClient(ServiceClient):
         session_id = self.training_session_id
         if session_id is None:
             return
-        if not self._fireworks_api_key:
+        if not self._fireworks_api_key and getattr(self, "_workload_identity_auth", None) is None:
             raise RuntimeError(
                 f"Cannot resolve the account for training session {session_id!r}; the service has no API key."
             )
         from fireworks.training.sdk.fireworks_client import FireworksClient
 
         with FireworksClient(
-            api_key=self._fireworks_api_key,
+            **self._rest_auth_kwargs("deleting a training session"),
             base_url=_fireworks_api_root_url(getattr(self, "_managed_base_url", None)),
             additional_headers=getattr(self, "_managed_additional_headers", None),
         ) as fw_client:
@@ -3665,13 +3874,15 @@ class FiretitanServiceClient(ServiceClient):
         # two threads both resolve (idempotent, same answer); never a premature None.
         account: str | None = None
         api_key = getattr(self, "_fireworks_api_key", None)
-        if api_key:
+        wif_auth = getattr(self, "_workload_identity_auth", None)
+        if api_key or wif_auth is not None:
             try:
                 from fireworks.training.sdk.fireworks_client import FireworksClient
 
                 base_url = _fireworks_api_root_url(getattr(self, "_managed_base_url", None))
                 account = FireworksClient(
                     api_key=api_key,
+                    workload_identity=wif_auth,
                     base_url=base_url,
                     additional_headers=getattr(self, "_managed_additional_headers", None),
                 ).account_id
@@ -3831,7 +4042,7 @@ class FiretitanServiceClient(ServiceClient):
         creates no training run and uses no concurrent-training-run quota."""
         body = {"base_model": base_model} if base_model is not None else {"training_run": training_run}
         with _RestClient(
-            api_key=self._require_fireworks_api_key("serverless sampling"),
+            **self._rest_auth_kwargs("serverless sampling"),
             base_url=serverless_base_url,
             additional_headers=self._serverless_sampling_headers(),
         ) as rest:
@@ -3870,6 +4081,7 @@ class FiretitanServiceClient(ServiceClient):
         cls,
         *,
         api_key: str | None = None,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
         managed_config=None,
         base_url: str | None = None,
         inference_url: str | None = None,
@@ -3886,7 +4098,10 @@ class FiretitanServiceClient(ServiceClient):
         ``"none"`` as a managed config keyword to control future-request prefix
         reuse across sampler hotloads.
         """
-        api_key = _fireworks_api_key(api_key)
+        if api_key is not None and workload_identity is not None:
+            raise TrainingError("The api_key and workload_identity client options are mutually exclusive")
+        if workload_identity is None:
+            api_key = _fireworks_api_key(api_key)
         base_url = _fireworks_base_url(base_url)
         if managed_config is None:
             managed_config = _managed_config_from_kwargs(managed_config_kwargs)
@@ -3896,6 +4111,7 @@ class FiretitanServiceClient(ServiceClient):
         return cls(
             base_url=base_url,
             api_key=api_key,
+            workload_identity=workload_identity,
             managed_config=managed_config,
             managed_base_url=base_url,
             managed_inference_url=inference_url,
@@ -3941,10 +4157,10 @@ class FiretitanServiceClient(ServiceClient):
                 raise RuntimeError("FiretitanServiceClient is closed")
             if self._managed_handle is not None:
                 return self._managed_handle
-            if self._fireworks_api_key is None:
+            if self._fireworks_api_key is None and getattr(self, "_workload_identity_auth", None) is None:
                 raise ValueError(
-                    "FireTitan SDK-managed Tinker compatibility requires a Fireworks API key. "
-                    "Construct FiretitanServiceClient with api_key=fw_... or set FIREWORKS_API_KEY."
+                    "FireTitan SDK-managed Tinker compatibility requires a Fireworks API key or workload_identity. "
+                    "Construct FiretitanServiceClient with api_key=fw_..., workload_identity=..., or set FIREWORKS_API_KEY."
                 )
             return self._provision_managed_handle(managed_config, user_metadata=user_metadata)
 
@@ -3962,7 +4178,7 @@ class FiretitanServiceClient(ServiceClient):
         from fireworks.training.sdk.managed import _create_managed_tinker_client
 
         self._managed_handle = _create_managed_tinker_client(
-            api_key=self._fireworks_api_key,
+            **self._rest_auth_kwargs("SDK-managed training"),
             config=managed_config,
             user_metadata=user_metadata,
             base_url=self._managed_base_url,
@@ -4405,20 +4621,39 @@ class FiretitanServiceClient(ServiceClient):
             init_method=effective_init_method,
         )
 
+        wire_state = model_wire_state(self.holder)
+
         async def _create():
             start = time.time()
-            with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                future = await client.models.create(
-                    request=types.CreateModelRequest(
-                        session_id=session_id,
-                        model_seq_id=model_seq_id,
-                        base_model=base_model,
-                        lora_config=lora_config,
-                        projection_head_dim=projection_head_dim,
-                        user_metadata=self._user_metadata(user_metadata),
-                        **({"optimizer_config": optimizer} if optimizer is not None else {}),
-                    ),
+
+            async def v1():
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await client.models.create(
+                        request=types.CreateModelRequest(
+                            session_id=session_id,
+                            model_seq_id=model_seq_id,
+                            base_model=base_model,
+                            lora_config=lora_config,
+                            projection_head_dim=projection_head_dim,
+                            user_metadata=self._user_metadata(user_metadata),
+                            **({"optimizer_config": optimizer} if optimizer is not None else {}),
+                        ),
+                    )
+
+            async def v2():
+                if projection_head_dim is not None:
+                    raise V2UnsupportedError("projection_head_dim is not supported by this trainer")
+                request = wire_codec.encode_create_model(
+                    model_seq_id=model_seq_id,
+                    base_model=base_model,
+                    lora_config=lora_config,
+                    user_metadata=self._user_metadata(user_metadata),
+                    optimizer=optimizer,
                 )
+                with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                    return await wire.submit(client, "create_model", request, session_id=session_id)
+
+            future = await wire_state.negotiate(v1, v2)
             return await _APIFuture(
                 _CreateModelResponse,
                 self.holder,
@@ -4453,6 +4688,7 @@ class FiretitanServiceClient(ServiceClient):
             supports_rdma_weight_sync=response.supports_rdma_weight_sync,
             rdma_weight_sync_enabled=response.rdma_weight_sync_enabled,
         )
+        training_client._wire_state = wire_state
         self._training_clients.append(training_client)
         return training_client
 
@@ -4933,7 +5169,7 @@ class FiretitanServiceClient(ServiceClient):
                 return FiretitanSamplingClient.create(
                     inference_url=serverless_base_url,
                     model=serverless_model,
-                    api_key=self._require_fireworks_api_key("serverless sampling"),
+                    **self._rest_auth_kwargs("serverless sampling"),
                     additional_headers=additional_headers,
                 )
             self.hotload_sampler_snapshot(model_path)
@@ -4974,7 +5210,7 @@ class FiretitanServiceClient(ServiceClient):
             return FiretitanSamplingClient.create(
                 inference_url=serverless_base_url,
                 model=serverless_model,
-                api_key=self._require_fireworks_api_key("serverless sampling"),
+                **self._rest_auth_kwargs("serverless sampling"),
                 additional_headers=additional_headers,
             )
 
@@ -5012,6 +5248,12 @@ class FiretitanServiceClient(ServiceClient):
         handle = getattr(self, "_managed_handle", None)
         return bool(handle is not None and getattr(handle, "requires_initial_sampler_sync", False))
 
+    def _rest_auth_kwargs(self, operation: str) -> dict[str, Any]:
+        wif_auth = getattr(self, "_workload_identity_auth", None)
+        if wif_auth is not None:
+            return {"workload_identity": wif_auth}
+        return {"api_key": self._require_fireworks_api_key(operation)}
+
     def _require_fireworks_api_key(self, operation: str) -> str:
         api_key = getattr(self, "_fireworks_api_key", None)
         if api_key is None:
@@ -5029,7 +5271,7 @@ class FiretitanServiceClient(ServiceClient):
         if deploy_mgr is not None:
             return deploy_mgr
         return DeploymentManager(
-            api_key=self._require_fireworks_api_key("deployment management"),
+            **self._rest_auth_kwargs("deployment management"),
             base_url=getattr(self, "_managed_base_url", None) or DEFAULT_FIREWORKS_API_URL,
             inference_url=getattr(self, "_managed_inference_url", None),
             hotload_api_url=getattr(self, "_managed_hotload_api_url", None),
@@ -5084,7 +5326,7 @@ class FiretitanServiceClient(ServiceClient):
                 or DEFAULT_FIREWORKS_API_URL
             ),
             model=model,
-            api_key=self._require_fireworks_api_key("deployment sampling"),
+            **self._rest_auth_kwargs("deployment sampling"),
             tokenizer=tokenizer,
             concurrency_controller=concurrency_controller,
             backend_managed_concurrency=backend_managed_concurrency,
@@ -5305,14 +5547,14 @@ class FiretitanServiceClient(ServiceClient):
             _create_managed_tinker_client,
         )
 
-        if self._fireworks_api_key is None:
+        if self._fireworks_api_key is None and getattr(self, "_workload_identity_auth", None) is None:
             raise ValueError(
-                "Provisioning a separate reference trainer requires a Fireworks API key. "
-                "Construct FiretitanServiceClient with api_key=fw_... or set FIREWORKS_API_KEY."
+                "Provisioning a separate reference trainer requires a Fireworks API key or workload_identity. "
+                "Construct FiretitanServiceClient with api_key=fw_..., workload_identity=..., or set FIREWORKS_API_KEY."
             )
         reference_config = _reference_managed_config(self._managed_config)
         handle = _create_managed_tinker_client(
-            api_key=self._fireworks_api_key,
+            **self._rest_auth_kwargs("reference trainer provisioning"),
             config=reference_config,
             user_metadata=user_metadata,
             base_url=self._managed_base_url,

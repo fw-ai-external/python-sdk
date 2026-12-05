@@ -18,13 +18,18 @@ import uuid
 import asyncio
 import logging
 import ipaddress
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 from urllib.parse import urlparse
 
 import httpx
 import urllib3
 
 from fireworks.training.sdk.errors import request_with_retries
+from fireworks.training.sdk._api_key_file import RenewedApiKey
+
+if TYPE_CHECKING:
+    from fireworks.lib.workload_identity import WorkloadIdentity, WorkloadIdentityAuth
+    from fireworks.training.sdk._core.lib._auth_token_provider import WorkloadIdentityAuthProvider
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -91,20 +96,55 @@ class _RestClient:
 
     def __init__(
         self,
-        api_key: str,
+        api_key: str | None = None,
         base_url: str = "https://api.fireworks.ai",
         additional_headers: dict[str, str] | None = None,
         verify_ssl: bool | None = None,
+        *,
+        workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
+        _token_exchange_base_url: str | None = None,
     ):
-        self.api_key = api_key
+        if api_key is not None and workload_identity is not None:
+            from fireworks.training.sdk._core._exceptions import TrainingError
+
+            raise TrainingError("The api_key and workload_identity client options are mutually exclusive")
+        if api_key is None and workload_identity is None:
+            from fireworks.training.sdk._core._exceptions import TrainingError
+
+            raise TrainingError("Either api_key or workload_identity must be provided")
+        self.api_key = api_key or ""
         self._account_id: str | None = None
         self.base_url = base_url.rstrip("/")
         self.additional_headers = additional_headers
         self._verify_ssl_override = verify_ssl
         self._base_verify = verify_ssl if verify_ssl is not None else _should_verify_ssl(base_url)
+        self._workload_identity_auth: WorkloadIdentityAuth | None = None
+        self._httpx_auth: WorkloadIdentityAuthProvider | None = None
+        if workload_identity is not None:
+            from fireworks.training.sdk._core.lib._auth_token_provider import (
+                WorkloadIdentityAuthProvider,
+                resolve_workload_identity_auth,
+            )
+
+            self._workload_identity_auth = resolve_workload_identity_auth(
+                workload_identity,
+                base_url=_token_exchange_base_url if _token_exchange_base_url is not None else base_url,
+            )
+            self._httpx_auth = WorkloadIdentityAuthProvider(self._workload_identity_auth)
         self._sync_client = _make_sync_client(self._base_verify)
+        if self._httpx_auth is not None:
+            self._sync_client.auth = self._httpx_auth
         self._async_client: httpx.AsyncClient | None = None
         self._async_client_loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def api_key(self) -> str:
+        """The key each request sends: reread from ``FIREWORKS_API_KEY_FILE`` when it came from there."""
+        return self._api_key.current()
+
+    @api_key.setter
+    def api_key(self, api_key: str) -> None:
+        self._api_key = RenewedApiKey.resolve(api_key)
 
     @property
     def account_id(self) -> str:
@@ -168,10 +208,20 @@ class _RestClient:
         elif self._async_client_loop is not loop:
             self._async_client = _make_async_client(self._base_verify)
             self._async_client_loop = loop
+        if self._httpx_auth is not None and self._async_client.auth is None:
+            self._async_client.auth = self._httpx_auth
         return self._async_client
+
+    def _bearer_auth_header(self) -> str:
+        """Return the Authorization header value; WIF fills the token in httpx's auth flow."""
+        if self._httpx_auth is not None:
+            return "Bearer "
+        return f"Bearer {self.api_key}"
 
     def _sync_request(self, url: str, **kwargs) -> httpx.Response:
         """Make a sync request, using a per-URL client if SSL differs from base."""
+        if self._httpx_auth is not None:
+            kwargs.setdefault("auth", self._httpx_auth)
         verify = self._verify_for_url(url)
         if verify != self._base_verify:
             with httpx.Client(verify=verify) as client:
@@ -192,8 +242,9 @@ class _RestClient:
         """
         headers: dict[str, str] = {
             "Content-Type": "application/json",
-            "X-Api-Key": self.api_key,
         }
+        if self._httpx_auth is None:
+            headers["X-Api-Key"] = self.api_key
         client_source = _validated_client_source(os.environ.get("FIREWORKS_CLIENT_SOURCE"))
         if client_source:
             headers["X-Fireworks-Client-Source"] = client_source
@@ -218,6 +269,8 @@ class _RestClient:
         url = f"{self.base_url}{path}"
         kwargs.setdefault("headers", self._headers())
         kwargs.setdefault("timeout", 30)
+        if self._httpx_auth is not None:
+            kwargs.setdefault("auth", self._httpx_auth)
         return request_with_retries(self._sync_client.get, url, **kwargs)
 
     def _post(self, path: str, **kwargs):
@@ -225,6 +278,8 @@ class _RestClient:
         retry = kwargs.pop("retry", True)
         kwargs.setdefault("headers", self._headers())
         kwargs.setdefault("timeout", 60)
+        if self._httpx_auth is not None:
+            kwargs.setdefault("auth", self._httpx_auth)
         post = self._sync_client.post
         if not retry:
             return post(url, **kwargs)
@@ -234,12 +289,16 @@ class _RestClient:
         url = f"{self.base_url}{path}"
         kwargs.setdefault("headers", self._headers())
         kwargs.setdefault("timeout", 60)
+        if self._httpx_auth is not None:
+            kwargs.setdefault("auth", self._httpx_auth)
         return request_with_retries(self._sync_client.delete, url, **kwargs)
 
     def _patch(self, path: str, **kwargs):
         url = f"{self.base_url}{path}"
         kwargs.setdefault("headers", self._headers())
         kwargs.setdefault("timeout", 60)
+        if self._httpx_auth is not None:
+            kwargs.setdefault("auth", self._httpx_auth)
         return request_with_retries(self._sync_client.patch, url, **kwargs)
 
     # -- Lifecycle -------------------------------------------------------------

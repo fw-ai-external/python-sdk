@@ -55,6 +55,8 @@ from fireworks.training.sdk.tokenizer_identity import is_code_free_model_name
 if TYPE_CHECKING:
     from fireworks.training.sdk._rdma import _RdmaSamplerBackend
 
+from fireworks.training.sdk._core.lib._auth_token_provider import extract_workload_identity_auth
+
 logger = logging.getLogger(__name__)
 
 DEPLOYMENT_TERMINAL_STATES = frozenset({"FAILED", "DELETED", "DELETING"})
@@ -423,10 +425,12 @@ class _TinkerSamplerBackend:
         tokenizer: Any | None = None,
         concurrency_controller: SamplingConcurrencyController | None = None,
     ) -> FiretitanSamplingClient:
+        deploy_wif = extract_workload_identity_auth(self.deploy_mgr)
         sampler = DeploymentSampler(
             inference_url=self.deploy_mgr.inference_url,
             model=self._deployment_model(),
-            api_key=self.deploy_mgr.api_key,
+            api_key=None if deploy_wif is not None else self.deploy_mgr.api_key,
+            workload_identity=deploy_wif,
             tokenizer=tokenizer,
         )
         if concurrency_controller is not None:
@@ -443,7 +447,8 @@ class _DeploymentAttachResult:
 
 def _build_resource_managers(
     *,
-    api_key: str,
+    api_key: str | None = None,
+    workload_identity: Any | None = None,
     base_url: str,
     inference_url: str | None,
     hotload_api_url: str | None,
@@ -453,12 +458,14 @@ def _build_resource_managers(
     """Construct the trainer and deployment REST managers for one session."""
     trainer_mgr = TrainerJobManager(
         api_key=api_key,
+        workload_identity=workload_identity,
         base_url=base_url,
         additional_headers=additional_headers,
         verify_ssl=verify_ssl,
     )
     deploy_mgr = DeploymentManager(
         api_key=api_key,
+        workload_identity=trainer_mgr._workload_identity_auth or workload_identity,
         base_url=base_url,
         inference_url=inference_url,
         hotload_api_url=hotload_api_url,
@@ -503,7 +510,8 @@ def _attach_managed_deployment(
 
 def _create_managed_tinker_client(
     *,
-    api_key: str,
+    api_key: str | None = None,
+    workload_identity: Any | None = None,
     config: _ManagedTinkerConfig,
     user_metadata: dict[str, str] | None = None,
     base_url: str = "https://api.fireworks.ai",
@@ -520,14 +528,18 @@ def _create_managed_tinker_client(
     ``max_context_length`` is resolved here from the shape and flows as a local;
     it is never folded back into ``config``.
     """
-    trainer_mgr, deploy_mgr = _build_resource_managers(
-        api_key=api_key,
-        base_url=base_url,
-        inference_url=inference_url,
-        hotload_api_url=hotload_api_url,
-        additional_headers=additional_headers,
-        verify_ssl=verify_ssl,
-    )
+    mgr_kwargs: dict[str, Any] = {
+        "api_key": api_key,
+        "base_url": base_url,
+        "inference_url": inference_url,
+        "hotload_api_url": hotload_api_url,
+        "additional_headers": additional_headers,
+        "verify_ssl": verify_ssl,
+    }
+    if workload_identity is not None:
+        mgr_kwargs["workload_identity"] = workload_identity
+    trainer_mgr, deploy_mgr = _build_resource_managers(**mgr_kwargs)
+    shared_wif_auth = extract_workload_identity_auth(trainer_mgr)
 
     profile = trainer_mgr.resolve_training_profile(config.training_shape_id) if config.training_shape_id else None
     max_context_length = config.max_context_length
@@ -558,6 +570,7 @@ def _create_managed_tinker_client(
             reference_future = executor.submit(
                 _create_managed_tinker_client,
                 api_key=api_key,
+                workload_identity=shared_wif_auth,
                 config=reference_config,
                 user_metadata=user_metadata,
                 base_url=base_url,
@@ -598,7 +611,13 @@ def _create_managed_tinker_client(
     if resolved_max_context_length is None:
         resolved_max_context_length = endpoint.max_context_length
 
-    service_client = FiretitanServiceClient(base_url=endpoint.base_url, api_key=api_key)
+    service_client_kwargs: dict[str, Any] = {
+        "base_url": endpoint.base_url,
+        "api_key": api_key,
+    }
+    if shared_wif_auth is not None:
+        service_client_kwargs["workload_identity"] = shared_wif_auth
+    service_client = FiretitanServiceClient(**service_client_kwargs)
     service_client._allow_duplicate_training_configs = config.max_lora_rank is not None
     handle = _ManagedTinkerHandle(
         service_client=service_client,

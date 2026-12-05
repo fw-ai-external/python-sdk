@@ -498,11 +498,13 @@ class TrainerJobManager(FireworksClient):
 
     def __init__(
         self,
-        api_key: str,
+        api_key: str | None = None,
         base_url: str = "https://api.fireworks.ai",
         additional_headers: dict[str, str] | None = None,
         verify_ssl: bool | None = None,
         trainer_gateway_url: str | None = None,
+        *,
+        workload_identity: Any | None = None,
         **kwargs,
     ):
         if "account_id" in kwargs:
@@ -515,6 +517,7 @@ class TrainerJobManager(FireworksClient):
             base_url=base_url,
             additional_headers=additional_headers,
             verify_ssl=verify_ssl,
+            workload_identity=workload_identity,
         )
         # Host for /training/v1 trainer-proxy calls when base_url doesn't serve them.
         self.trainer_gateway_url = (
@@ -780,7 +783,7 @@ class TrainerJobManager(FireworksClient):
         try:
             r = self._sync_client.get(
                 f"{base_url}/api/v1/healthz",
-                headers=self._headers(Authorization=f"Bearer {self.api_key}"),
+                headers=self._headers(Authorization=self._bearer_auth_header()),
                 timeout=timeout,
             )
             return r.status_code == 200
