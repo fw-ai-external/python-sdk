@@ -595,8 +595,13 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
         future_state = wire.future_state(response, response_headers)
         if future_state == "pending":
             pending = response.pending
-            if pending.checkpoint_loading:
+            if pending.progress:
+                # How far the trainer's checkpoint or weights I/O for this call has come (a save, an export or a
+                # load). A trainer without it sends a load's message alone.
+                self._log_progress(pending.progress)
+            elif pending.checkpoint_loading:
                 self._log_checkpoint_loading(pending.message)
+            if pending.checkpoint_loading:
                 return _TryAgain(queue_state=QueueState.ACTIVE)
             if pending.message:
                 return _TryAgain(queue_state=QueueState.UNKNOWN, queue_state_reason=pending.message)
@@ -617,13 +622,21 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
         return _SuccessV2(response=response, headers=response_headers)
 
     def _log_checkpoint_loading(self, message: str) -> None:
+        if self._pending_log_due():
+            detail = f": {message}" if message else ""
+            logger.info("%s %s is waiting for a checkpoint to load%s", self.request_type, self.request_id, detail)
+
+    def _log_progress(self, progress: str) -> None:
+        if self._pending_log_due():
+            logger.info("%s %s is in progress: %s", self.request_type, self.request_id, progress)
+
+    def _pending_log_due(self) -> bool:
         now = time.monotonic()
         last = getattr(self, "_checkpoint_loading_logged_at", None)
         if last is not None and now - last < _CHECKPOINT_LOADING_LOG_INTERVAL_SECONDS:
-            return
+            return False
         self._checkpoint_loading_logged_at = now
-        detail = f": {message}" if message else ""
-        logger.info("%s %s is waiting for a checkpoint to load%s", self.request_type, self.request_id, detail)
+        return True
 
     async def _handle_outcome(
         self,
