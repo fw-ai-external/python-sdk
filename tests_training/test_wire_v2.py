@@ -923,6 +923,54 @@ def test_v2_future_pending_metadata_then_result(connect, caplog):
     assert any("waiting for a checkpoint to load: restoring step-4" in r.message for r in caplog.records)
 
 
+@pytest.mark.parametrize(
+    ("operation", "pending"),
+    [
+        ("save_weights", {}),
+        # A load the trainer prepares keeps its checkpoint_loading message; the SDK shows the progress instead.
+        ("load_weights", {"checkpoint_loading": True, "message": "Loading checkpoint from durable remote storage"}),
+    ],
+)
+def test_v2_future_progress_is_logged(
+    connect: Callable[..., FiretitanServiceClient],
+    caplog: pytest.LogCaptureFixture,
+    operation: str,
+    pending: dict[str, Any],
+) -> None:
+    label = "Saving checkpoint" if operation == "save_weights" else "Preparing checkpoint"
+
+    def futures(called: str, body: bytes) -> list[pb.FutureResponse] | None:
+        if called != operation:
+            return None
+        done = pb.FutureResponse()
+        if operation == "save_weights":
+            done.save_weights.path = "dcp/step-1"
+        else:
+            done.load_weights.path = "dcp/step-1"
+        return [
+            pb.FutureResponse(pending=pb.FuturePending(progress=f"{label}: 42%", **pending)),
+            pb.FutureResponse(pending=pb.FuturePending(progress=f"{label}: 97%", **pending)),
+            done,
+        ]
+
+    trainer = FakeV2Trainer(futures=futures)
+    service = connect(trainer)
+    client = service.create_training_client("test/model")
+    caplog.set_level(logging.INFO, logger="fireworks.training.sdk._core.lib.api_future_impl")
+    caplog.set_level(logging.INFO, logger="fireworks.training.sdk._core.lib.queue_state_logger")
+    if operation == "save_weights":
+        client.save_state("step-1").result(timeout=10)
+    else:
+        client.load_state("step-1").result(timeout=10)
+    messages = [r.getMessage() for r in caplog.records]
+    progress = [m for m in messages if "is in progress" in m]
+    # Logged at most once a minute, instead of the load's message.
+    assert len(progress) == 1 and progress[0].endswith(f"is in progress: {label}: 42%"), progress
+    assert not any("waiting for a checkpoint to load" in m for m in messages), messages
+    # Progress is not a queue state: nothing reports the call as paused.
+    assert not any("is paused" in m for m in messages), messages
+
+
 def test_v2_future_error_fails_with_category_and_class(connect):
     def futures(operation, body):
         if operation == "optim_step":
