@@ -1001,12 +1001,16 @@ class TrainingResult(_message.Message):
     ) -> None: ...
 
 class FuturePending(_message.Message):
-    __slots__ = ("checkpoint_loading", "message")
+    __slots__ = ("checkpoint_loading", "message", "progress")
     CHECKPOINT_LOADING_FIELD_NUMBER: _ClassVar[int]
     MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    PROGRESS_FIELD_NUMBER: _ClassVar[int]
     checkpoint_loading: bool
     message: str
-    def __init__(self, checkpoint_loading: bool = ..., message: _Optional[str] = ...) -> None: ...
+    progress: str
+    def __init__(
+        self, checkpoint_loading: bool = ..., message: _Optional[str] = ..., progress: _Optional[str] = ...
+    ) -> None: ...
 
 class FutureMetadata(_message.Message):
     __slots__ = ("response_payload_size",)
