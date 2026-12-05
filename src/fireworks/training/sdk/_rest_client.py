@@ -25,6 +25,7 @@ import httpx
 import urllib3
 
 from fireworks.training.sdk.errors import request_with_retries
+from fireworks.training.sdk._api_key_file import RenewedApiKey
 
 if TYPE_CHECKING:
     from fireworks.lib.workload_identity import WorkloadIdentity, WorkloadIdentityAuth
@@ -135,6 +136,15 @@ class _RestClient:
             self._sync_client.auth = self._httpx_auth
         self._async_client: httpx.AsyncClient | None = None
         self._async_client_loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def api_key(self) -> str:
+        """The key each request sends: reread from ``FIREWORKS_API_KEY_FILE`` when it came from there."""
+        return self._api_key.current()
+
+    @api_key.setter
+    def api_key(self, api_key: str) -> None:
+        self._api_key = RenewedApiKey.resolve(api_key)
 
     @property
     def account_id(self) -> str:

@@ -45,6 +45,7 @@ _REQUEST_LOCAL_HEADERS = frozenset({"authorization", "x-api-key", "x-fireworks-s
 _TERMINAL_ENGINE_LIMIT = 4096
 _RUNTIME_MODULES = (
     "__init__.py",
+    "_api_key_file.py",  # imported by _rest_client.py
     "_rest_client.py",
     "_sse.py",
     "concurrency.py",
