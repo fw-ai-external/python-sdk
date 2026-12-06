@@ -132,6 +132,22 @@ class TrainingAPIError(RuntimeError):
         self.metadata = dict(metadata or {})
 
 
+def is_free_tier_reason(reason: str | None) -> bool:
+    """Whether ``reason`` is a non-retryable training-tier refusal.
+
+    Covers every ``FREE_TIER_*`` and ``TRAINING_TIER_*`` reason plus
+    ``PAYMENT_METHOD_REQUIRED``. ``FREE_TIER_RATE_LIMITED`` is an ordinary
+    retryable rate limit.
+    """
+    if not reason or reason == "FREE_TIER_RATE_LIMITED":
+        return False
+    return reason.startswith(("FREE_TIER_", "TRAINING_TIER_")) or reason == "PAYMENT_METHOD_REQUIRED"
+
+
+class FreeTierError(TrainingAPIError):
+    """Non-retryable training-tier refusal; ``reason`` names the cause."""
+
+
 HTTP_STATUS_HINTS: dict[int, str] = {
     400: "Check that all request parameters are valid.",
     401: (
@@ -209,6 +225,12 @@ def parse_training_api_error(
         # malformed details block must not turn one API failure into another.
         pass
 
+    if is_free_tier_reason(reason):
+        err = FreeTierError(message, status_code=status_code, reason=reason, metadata=metadata)
+        if lifecycle_status is not None:
+            err._fireworks_training_error_status = lifecycle_status  # type: ignore[attr-defined]
+        return err
+
     rendered = message
     if context:
         http_suffix = f" (HTTP {status_code})" if status_code is not None else ""
@@ -222,6 +244,20 @@ def parse_training_api_error(
     if lifecycle_status is not None:
         error._fireworks_training_error_status = lifecycle_status
     return error
+
+
+def _free_tier_error(body: Any, *, status_code: int | None) -> FreeTierError | None:
+    if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping):
+        body = body["error"]
+    if not isinstance(body, Mapping):
+        return None
+    reason, metadata = _compatibility_error_info(dict(body))
+    if reason is None and isinstance(ec := body.get("error_class"), str):
+        reason = ec.upper()
+    if not is_free_tier_reason(reason):
+        return None
+    msg = body.get("message") or body.get("detail")
+    return FreeTierError(msg if isinstance(msg, str) and msg else reason, status_code=status_code, reason=reason, metadata=metadata)
 
 
 def _attach_training_error_status(exc: BaseException, resp: Any) -> bool:

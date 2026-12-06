@@ -3964,9 +3964,9 @@ class TestCreateTrainingClientDuplicate:
         svc._default_user_metadata = None
         # _created_training_configs is keyed by _TrainingKey
         # (base_model, lora_rank, seed, train_mlp, train_attn, train_unembed,
-        # lora_alpha, projection_head_dim, lora_init_method, optimizer_family);
+        # lora_alpha, projection_head_dim, lora_init_method, optimizer_family, training_tier);
         # a namedtuple compares equal to the plain tuple with the same fields.
-        svc._created_training_configs = {("model-a", 0, None, True, True, True, None, None, None, "adamw")}
+        svc._created_training_configs = {("model-a", 0, None, True, True, True, None, None, None, "adamw", "paid")}
 
         with pytest.raises(ValueError, match="already exists"):
             svc.create_training_client("model-a", lora_rank=0)
@@ -3979,7 +3979,7 @@ class TestCreateTrainingClientDuplicate:
         svc = FiretitanServiceClient.__new__(FiretitanServiceClient)
         svc._managed_config = None
         svc._default_user_metadata = None
-        svc._created_training_configs = {("model-a", 0, None, True, True, True, None, None, None, "adamw")}
+        svc._created_training_configs = {("model-a", 0, None, True, True, True, None, None, None, "adamw", "paid")}
         svc._training_clients = []
         svc.holder = MagicMock()
         svc.holder.get_session_id.return_value = 1

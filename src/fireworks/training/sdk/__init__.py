@@ -53,6 +53,7 @@ _EXPORTS = {
     "SaveSamplerResult": ("fireworks.training.sdk.client", "SaveSamplerResult"),
     "GradNormMetricsMode": ("fireworks.training.sdk.client", "GradNormMetricsMode"),
     "GradAccNormalization": ("fireworks.training.sdk.client", "GradAccNormalization"),
+    "TrainingTier": ("fireworks.training.sdk.client", "TrainingTier"),
     "FiretitanServiceClient": ("fireworks.training.sdk.client", "FiretitanServiceClient"),
     "FiretitanSampleResponse": ("fireworks.training.sdk.client", "FiretitanSampleResponse"),
     "FiretitanSamplingClient": ("fireworks.training.sdk.client", "FiretitanSamplingClient"),
@@ -64,6 +65,7 @@ _EXPORTS = {
     "SamplingClient": ("fireworks.training.sdk.client", "FiretitanSamplingClient"),
     "FiretitanSampledSequence": ("fireworks.training.sdk.client", "FiretitanSampledSequence"),
     "TrainingAPIError": ("fireworks.training.sdk.errors", "TrainingAPIError"),
+    "FreeTierError": ("fireworks.training.sdk.errors", "FreeTierError"),
     "FiretitanProvisioningConfig": ("fireworks.training.sdk.managed", "FiretitanProvisioningConfig"),
     # Trainer and deployment orchestration.
     "TrainerJobConfig": ("fireworks.training.sdk.trainer", "TrainerJobConfig"),
