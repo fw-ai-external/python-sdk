@@ -915,7 +915,8 @@ def test_v2_future_pending_metadata_then_result(connect, caplog):
     trainer = FakeV2Trainer(futures=futures)
     service = connect(trainer)
     client = service.create_training_client("test/model")
-    with caplog.at_level(logging.INFO, logger="fireworks.training.sdk._core.lib.api_future_impl"):
+    # Only the root level: the SDK's own logger levels stay as it set them on import.
+    with caplog.at_level(logging.INFO):
         result = client.forward_backward([_fb_datum([1])], "cross_entropy").result(timeout=10)
     assert np.isinf(result.loss_fn_outputs[0]["logprobs"].to_numpy()[0])
     fb_polls = [allow for request_id, allow in trainer.retrievals if request_id == "req-1"]
@@ -947,25 +948,30 @@ def test_v2_future_progress_is_logged(
             done.save_weights.path = "dcp/step-1"
         else:
             done.load_weights.path = "dcp/step-1"
+        stages = [label] if operation == "save_weights" else [label, "Loading checkpoint"]
         return [
-            pb.FutureResponse(pending=pb.FuturePending(progress=f"{label}: 42%", **pending)),
-            pb.FutureResponse(pending=pb.FuturePending(progress=f"{label}: 97%", **pending)),
-            done,
-        ]
+            pb.FutureResponse(pending=pb.FuturePending(progress=text, **pending))
+            for stage in stages
+            for text in (stage, f"{stage}: 42%", f"{stage}: 44%, about 3 min left", f"{stage}: 97%")
+        ] + [done]
 
     trainer = FakeV2Trainer(futures=futures)
     service = connect(trainer)
     client = service.create_training_client("test/model")
-    caplog.set_level(logging.INFO, logger="fireworks.training.sdk._core.lib.api_future_impl")
-    caplog.set_level(logging.INFO, logger="fireworks.training.sdk._core.lib.queue_state_logger")
+    # Only the root level, as a user's process sets it: the SDK's own logger levels stay as it set them on import.
+    caplog.set_level(logging.INFO)
     if operation == "save_weights":
         client.save_state("step-1").result(timeout=10)
     else:
         client.load_state("step-1").result(timeout=10)
     messages = [r.getMessage() for r in caplog.records]
-    progress = [m for m in messages if "is in progress" in m]
-    # Logged at most once a minute, instead of the load's message.
-    assert len(progress) == 1 and progress[0].endswith(f"is in progress: {label}: 42%"), progress
+    progress = [m.partition("is in progress: ")[2] for m in messages if "is in progress" in m]
+    # Each stage's start and each new tenth, instead of the load's message; a poll within the same tenth is
+    # logged at most once a minute.
+    expected = [label, f"{label}: 42%", f"{label}: 97%"]
+    if operation == "load_weights":
+        expected += ["Loading checkpoint", "Loading checkpoint: 42%", "Loading checkpoint: 97%"]
+    assert progress == expected, progress
     assert not any("waiting for a checkpoint to load" in m for m in messages), messages
     # Progress is not a queue state: nothing reports the call as paused.
     assert not any("is paused" in m for m in messages), messages
