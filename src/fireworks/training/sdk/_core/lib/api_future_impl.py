@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 import asyncio
 import logging
@@ -40,6 +41,9 @@ from fireworks.training.sdk._wire import codec as wire_codec, transport as wire,
 from fireworks.training.sdk._core.proto.response_conv import PROTO_SUPPORTED_TYPES, deserialize_proto_response
 
 logger = logging.getLogger(__name__)
+# What a pending poll tells the user (I/O progress, a cold checkpoint load). Not this module's logger, which the SDK
+# sets to ERROR on import (_rest_client) to keep retry noise quiet.
+pending_logger = logging.getLogger("fireworks.training.sdk.progress")
 
 T = TypeVar("T")
 U = TypeVar("U")
@@ -49,6 +53,7 @@ _UNCOMPUTED = object()
 _RETRIEVE_FUTURE_HEADER_TIMEOUT_SECONDS = 45.0
 _RETRIEVE_FUTURE_BODY_IDLE_TIMEOUT_SECONDS = 45.0
 _CHECKPOINT_LOADING_LOG_INTERVAL_SECONDS = 60.0
+_PROGRESS_PERCENT = re.compile(r"(\d+)%")
 _DIAGNOSTIC_HEADERS = frozenset(
     {
         "content-type",
@@ -624,11 +629,25 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
     def _log_checkpoint_loading(self, message: str) -> None:
         if self._pending_log_due():
             detail = f": {message}" if message else ""
-            logger.info("%s %s is waiting for a checkpoint to load%s", self.request_type, self.request_id, detail)
+            pending_logger.info(
+                "%s %s is waiting for a checkpoint to load%s", self.request_type, self.request_id, detail
+            )
 
     def _log_progress(self, progress: str) -> None:
-        if self._pending_log_due():
-            logger.info("%s %s is in progress: %s", self.request_type, self.request_id, progress)
+        # "<stage>[: <percent>%[, <time left>]]". A line when the stage changes (a load's GPU read after its
+        # preparation) or reaches a new tenth, otherwise at most once a minute.
+        stage = progress.partition(":")[0]
+        percent = _PROGRESS_PERCENT.search(progress)
+        tenth = int(percent.group(1)) // 10 if percent else -1
+        last_stage, last_tenth = getattr(self, "_progress_logged", (None, -1))
+        if stage != last_stage:
+            last_tenth = -1
+        if stage != last_stage or tenth > last_tenth:
+            self._checkpoint_loading_logged_at = time.monotonic()
+        elif not self._pending_log_due():
+            return
+        self._progress_logged = (stage, max(tenth, last_tenth))
+        pending_logger.info("%s %s is in progress: %s", self.request_type, self.request_id, progress)
 
     def _pending_log_due(self) -> bool:
         now = time.monotonic()
