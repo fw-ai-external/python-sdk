@@ -132,6 +132,8 @@ DEFAULT_PARALLEL_CHUNK_SEND_CONCURRENCY: int = 128
 PARALLEL_CHUNK_SEND_CONCURRENCY_ENV = "FIREWORKS_TRAINING_PARALLEL_CHUNK_SEND_CONCURRENCY"
 TRAINING_RELEASE_CHANNEL_ENV = "FIREWORKS_TRAINING_RELEASE_CHANNEL"
 TRAINING_RELEASE_CHANNEL_HEADER = "Fireworks-Release-Channel"
+TRAINING_TIER_ENV = "FIREWORKS_TRAINING_TIER"
+TRAINING_TIER_HEADER = "Fireworks-Training-Tier"
 FIRETITAN_TINKER_CLIENT_CONFIG: dict[str, bool] = {
     "parallel_fwdbwd_chunks": True,
     "proto_write_fwdbwd": False,
@@ -276,6 +278,22 @@ def _is_api_key_header(name: str) -> bool:
     """Whether a header carries the Fireworks API key (or another bearer)."""
     lowered = name.lower()
     return any(marker in lowered for marker in _API_KEY_HEADER_MARKERS)
+
+
+class TrainingTier(str, Enum):
+    """Serverless training tier of a run."""
+
+    FREE = "free"
+    PAID = "paid"
+
+
+def _training_tier(field: str, value: Any) -> TrainingTier | None:
+    if value is None:
+        return None
+    try:
+        return TrainingTier(value)
+    except ValueError:
+        raise ValueError(f"{field} must be 'free' or 'paid', got {value!r}") from None
 
 
 def _serverless_caller_headers(default_headers: Mapping[str, str] | None) -> dict[str, str]:
@@ -944,6 +962,7 @@ class _TrainingKey(NamedTuple):
     projection_head_dim: int | None
     lora_init_method: str | None
     optimizer_family: str = "adamw"
+    training_tier: TrainingTier = TrainingTier.PAID
 
 
 class _MappedAPIFuture(APIFuture[T]):
@@ -3622,6 +3641,7 @@ class FiretitanServiceClient(ServiceClient):
         serverless = self._training_base_url.rstrip("/").endswith("/training/v1/serverless")
         if release_channel and not serverless:
             raise ValueError("release_channel is only supported for serverless training")
+        self._default_training_tier: TrainingTier | None = None
         if serverless:
             headers = dict(kwargs.get("default_headers") or {})
             channel_header_names = [name for name in headers if name.lower() == TRAINING_RELEASE_CHANNEL_HEADER.lower()]
@@ -3632,7 +3652,13 @@ class FiretitanServiceClient(ServiceClient):
                     del headers[name]
                 if release_channel:
                     headers[TRAINING_RELEASE_CHANNEL_HEADER] = release_channel
-                kwargs["default_headers"] = headers
+            for name in (*headers, *(self._managed_additional_headers or {})):
+                if name.lower() == TRAINING_TIER_HEADER.lower():
+                    raise ValueError(
+                        f"Select the tier with training_tier= or {TRAINING_TIER_ENV}, not a {TRAINING_TIER_HEADER} header"
+                    )
+            self._default_training_tier = _training_tier(TRAINING_TIER_ENV, os.environ.get(TRAINING_TIER_ENV) or None)
+            kwargs["default_headers"] = headers
         self._serverless_caller_headers = _serverless_caller_headers(kwargs.get("default_headers"))
         if self._workload_identity_auth is not None:
             kwargs.setdefault("_client_config", dict(FIRETITAN_TINKER_CLIENT_CONFIG))
@@ -3648,9 +3674,12 @@ class FiretitanServiceClient(ServiceClient):
             headers.setdefault("X-API-Key", self._fireworks_api_key)
             kwargs["default_headers"] = headers
             kwargs.setdefault("_client_config", dict(FIRETITAN_TINKER_CLIENT_CONFIG))
-            super().__init__(*args, api_key=api_key, **kwargs)
-            return
         super().__init__(*args, api_key=api_key, **kwargs)
+
+    @property
+    def default_training_tier(self) -> TrainingTier | None:
+        """``FIREWORKS_TRAINING_TIER`` for new runs, or None to use the server default (paid)."""
+        return getattr(self, "_default_training_tier", None)
 
     def _user_metadata(
         self,
@@ -4462,6 +4491,8 @@ class FiretitanServiceClient(ServiceClient):
         projection_head_dim: int | None = None,
         lora_init_method: str | None = None,
         optimizer: types.OptimizerConfig | None = None,
+        *,
+        training_tier: TrainingTier | str | None = None,
     ) -> FiretitanTrainingClient:
         """Create a FiretitanTrainingClient (full-param or LoRA).
 
@@ -4508,6 +4539,12 @@ class FiretitanServiceClient(ServiceClient):
         elif projection_head_dim is not None and projection_head_dim < 0:
             raise ValueError("projection_head_dim must be a non-negative integer when set")
         managed_config = self._managed_config
+        training_tier = _training_tier("training_tier", training_tier)
+        if training_tier is not None and (
+            managed_config is not None
+            or not getattr(self, "_training_base_url", "").rstrip("/").endswith("/training/v1/serverless")
+        ):
+            raise ValueError("training_tier is only supported for serverless training")
         if managed_config is not None and managed_config.max_lora_rank is not None:
             configured_projection_head_dim = managed_config.projection_head_dim
             if isinstance(optimizer, types.DimuonOptimizerConfig) and configured_projection_head_dim:
@@ -4585,6 +4622,8 @@ class FiretitanServiceClient(ServiceClient):
 
         if base_model is None:
             raise ValueError("base_model is required for a direct training client")
+        run_tier = training_tier or self.default_training_tier
+        run_tier_kwargs = {"extra_headers": {TRAINING_TIER_HEADER: run_tier.value}} if run_tier else {}
         effective_alpha = lora_alpha if lora_rank > 0 else None
         effective_init_method = lora_init_method if lora_rank > 0 else None
         config_key = _TrainingKey(
@@ -4598,6 +4637,7 @@ class FiretitanServiceClient(ServiceClient):
             projection_head_dim,
             (effective_init_method or DEFAULT_LORA_INIT_METHOD) if lora_rank > 0 else None,
             optimizer.type if optimizer is not None else "adamw",
+            run_tier or TrainingTier.PAID,
         )
         if config_key in self._created_training_configs and not getattr(
             self, "_allow_duplicate_training_configs", False
@@ -4638,6 +4678,7 @@ class FiretitanServiceClient(ServiceClient):
                             user_metadata=self._user_metadata(user_metadata),
                             **({"optimizer_config": optimizer} if optimizer is not None else {}),
                         ),
+                        **run_tier_kwargs,
                     )
 
             async def v2():
@@ -4651,7 +4692,9 @@ class FiretitanServiceClient(ServiceClient):
                     optimizer=optimizer,
                 )
                 with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await wire.submit(client, "create_model", request, session_id=session_id)
+                    return await wire.submit(
+                        client, "create_model", request, session_id=session_id, **run_tier_kwargs
+                    )
 
             future = await wire_state.negotiate(v1, v2)
             return await _APIFuture(
@@ -4666,7 +4709,12 @@ class FiretitanServiceClient(ServiceClient):
         response = self.holder.run_coroutine_threadsafe(_create()).result()
         model_id = response.model_id
         self._created_training_configs.add(config_key)
-        logger.info("Created model %s (lora_rank=%d)", model_id, lora_rank)
+        logger.info(
+            "Created model %s (lora_rank=%d, training_tier=%s)",
+            model_id,
+            lora_rank,
+            run_tier.value if run_tier else "server default",
+        )
 
         training_client = FiretitanTrainingClient(
             holder=self.holder,
@@ -4705,6 +4753,8 @@ class FiretitanServiceClient(ServiceClient):
         projection_head_dim: int | None = None,
         init_method: str | None = None,
         optimizer: types.OptimizerConfig | None = None,
+        *,
+        training_tier: TrainingTier | str | None = None,
     ) -> FiretitanTrainingClient:
         """Tinker-compatible LoRA factory name.
 
@@ -4725,6 +4775,7 @@ class FiretitanServiceClient(ServiceClient):
             projection_head_dim=projection_head_dim,
             lora_init_method=init_method,
             **({"optimizer": optimizer} if optimizer is not None else {}),
+            training_tier=training_tier,
         )
 
     async def create_lora_training_client_async(
@@ -4740,6 +4791,8 @@ class FiretitanServiceClient(ServiceClient):
         projection_head_dim: int | None = None,
         init_method: str | None = None,
         optimizer: types.OptimizerConfig | None = None,
+        *,
+        training_tier: TrainingTier | str | None = None,
     ) -> FiretitanTrainingClient:
         return await asyncio.to_thread(
             self.create_lora_training_client,
@@ -4754,6 +4807,7 @@ class FiretitanServiceClient(ServiceClient):
             projection_head_dim=projection_head_dim,
             init_method=init_method,
             **({"optimizer": optimizer} if optimizer is not None else {}),
+            training_tier=training_tier,
         )
 
     def _managed_config_for_resume(self) -> Any | None:

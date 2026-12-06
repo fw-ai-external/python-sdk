@@ -121,14 +121,16 @@ async def call(
     *,
     model_id: str | None = None,
     session_id: str | None = None,
+    extra_headers: Mapping[str, str] | None = None,
     timeout: float | httpx.Timeout | None | NotGiven = NOT_GIVEN,
     max_retries: int | NotGiven = NOT_GIVEN,
 ) -> tuple[M, httpx.Response]:
     """One v2 call; ``request=None`` is a GET route."""
     path = API_PREFIX + operation
-    options = _options(
-        _routing_headers(model_id=model_id, session_id=session_id), timeout=timeout, max_retries=max_retries
-    )
+    headers = _routing_headers(model_id=model_id, session_id=session_id)
+    if extra_headers:
+        headers.update(extra_headers)
+    options = _options(headers, timeout=timeout, max_retries=max_retries)
     if request is None:
         response = await client.get(path, cast_to=httpx.Response, options=options)
     else:
@@ -143,6 +145,7 @@ async def submit(
     *,
     model_id: str | None = None,
     session_id: str | None = None,
+    extra_headers: Mapping[str, str] | None = None,
     max_retries: int | NotGiven = NOT_GIVEN,
 ) -> V2Future:
     """Submit an operation; the future ID comes from the response header."""
@@ -153,6 +156,7 @@ async def submit(
         pb.SubmitResponse,
         model_id=model_id,
         session_id=session_id,
+        extra_headers=extra_headers,
         max_retries=max_retries,
     )
     request_id = response.headers.get(REQUEST_ID_HEADER)

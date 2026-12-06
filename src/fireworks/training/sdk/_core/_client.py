@@ -9,6 +9,7 @@ import httpx
 
 from fireworks.training.sdk._core import _exceptions
 from fireworks.training.sdk.errors import (
+    _free_tier_error,
     _is_serverless_gateway_url,
     _attach_training_error_source,
     _serverless_gateway_source_error,
@@ -66,6 +67,21 @@ def resolve_training_base_url(base_url: str | httpx.URL | None) -> str | httpx.U
     if base_url is None:
         base_url = os.environ.get("TINKER_BASE_URL")
     return base_url or "https://api.fireworks.ai/training/v1/serverless"
+
+
+def _is_free_tier_refusal(response: httpx.Response) -> bool:
+    """Whether a serverless gateway error response is a training-tier refusal."""
+    # lazy: the v2 wire module imports this client module for typing.
+    from fireworks.training.sdk._wire.transport import decode_error_response
+
+    try:
+        if not _is_serverless_gateway_url(response.request.url):
+            return False
+        decoded = decode_error_response(response)
+        body = decoded[1] if decoded is not None else response.json()
+        return _free_tier_error(body, status_code=response.status_code) is not None
+    except Exception:
+        return False
 
 
 class AsyncTrainingHTTPClient(AsyncAPIClient):
@@ -269,14 +285,28 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
         return exc
 
     @override
+    def _should_retry(self, response: httpx.Response) -> bool:
+        return not _is_free_tier_refusal(response) and super()._should_retry(response)
+
+    @override
     def _make_status_error(self, err_msg: str, *, body: object, response: httpx.Response) -> APIStatusError:
         exc = self._make_status_error_unclassified(err_msg, body=body, response=response)
+        free_tier_error = None
         try:
             if _is_serverless_gateway_url(response.request.url):
                 candidate = body if isinstance(body, Mapping) else response.json()
-                _attach_training_error_source(exc, _serverless_gateway_source_error(candidate))
+                source = _serverless_gateway_source_error(candidate)
+                _attach_training_error_source(exc, source)
+                free_tier_error = _free_tier_error(candidate, status_code=response.status_code)
+                if free_tier_error is not None:
+                    _attach_training_error_source(free_tier_error, source)
         except Exception:
             pass
+        if free_tier_error is not None:
+            # A tier refusal is not an HTTP-status retry candidate anywhere in
+            # the SDK: raise the typed error instead of returning an
+            # APIStatusError that future polling would retry on 400.
+            raise free_tier_error from None
         return exc
 
     def _make_status_error_unclassified(

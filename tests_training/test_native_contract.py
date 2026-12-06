@@ -66,6 +66,12 @@ def test_native_public_method_signatures_match_frozen_baseline(cls: type) -> Non
             "params": [["self", "POSITIONAL_OR_KEYWORD", "<class 'inspect._empty'>"]],
         }
     if cls is sdk_client.FiretitanServiceClient:
+        # Fireworks-only: the serverless tier of one run (keyword-only, outside the Tinker shape).
+        run_tier = ["training_tier", "KEYWORD_ONLY", "None"]
+        for method in ("create_training_client", "create_lora_training_client", "create_lora_training_client_async"):
+            params = current[method]["params"]
+            assert run_tier in params
+            params.remove(run_tier)
         for name in (
             "create_training_client",
             "create_lora_training_client",
