@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.44 (2026-12-07)
+
+Full Changelog: [v1.2.43...v1.2.44](https://github.com/fw-ai-external/python-sdk/compare/v1.2.43...v1.2.44)
+
+### Bug Fixes
+* **training-sdk:** name the checkpoint in save and load progress logs (`LoadWeights step-2 is in progress: Loading checkpoint: 47%`) instead of the request id. A cross-job load shows the checkpoint's name, and other requests keep their id.
+
 ## 1.2.43 (2026-12-06)
 
 Full Changelog: [v1.2.42...v1.2.43](https://github.com/fw-ai-external/python-sdk/compare/v1.2.42...v1.2.43)

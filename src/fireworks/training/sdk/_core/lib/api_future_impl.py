@@ -265,11 +265,15 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
         request_start_time: float,
         request_type: str,
         queue_state_observer: QueueStateObserver | None = None,
+        checkpoint: str | None = None,
     ):
         self.model_cls = model_cls
         self.holder = holder
         self.untyped_future = untyped_future
         self.request_type = request_type
+        # Pending lines name a save's or load's checkpoint (the last part of its name, path or cross-job ref, such
+        # as "step-2"), and other requests by their id.
+        self._pending_log_name = (checkpoint or "").rstrip("/").rpartition("/")[2] or untyped_future.request_id
         self._cached_result: Any = _UNCOMPUTED
 
         # This helps us collect telemetry about how long (1) it takes the
@@ -630,7 +634,7 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
         if self._pending_log_due():
             detail = f": {message}" if message else ""
             pending_logger.info(
-                "%s %s is waiting for a checkpoint to load%s", self.request_type, self.request_id, detail
+                "%s %s is waiting for a checkpoint to load%s", self.request_type, self._pending_log_name, detail
             )
 
     def _log_progress(self, progress: str) -> None:
@@ -647,7 +651,7 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
         elif not self._pending_log_due():
             return
         self._progress_logged = (stage, max(tenth, last_tenth))
-        pending_logger.info("%s %s is in progress: %s", self.request_type, self.request_id, progress)
+        pending_logger.info("%s %s is in progress: %s", self.request_type, self._pending_log_name, progress)
 
     def _pending_log_due(self) -> bool:
         now = time.monotonic()

@@ -3200,6 +3200,7 @@ class FiretitanTrainingClient(TrainingClient):
             request_start_time=start,
             request_type="SaveWeightsForSampler",
             queue_state_observer=self._queue_state_logger,
+            checkpoint=actual_name,
         )
         assert resp.path is not None
         public_path = resp.path
