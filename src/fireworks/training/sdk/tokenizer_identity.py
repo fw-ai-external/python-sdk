@@ -79,6 +79,9 @@ GLM5_RENDERER_NAMES = frozenset(
     "glm53_flash_preserve_thinking_low",
     "glm53_flash_preserve_thinking_high",
     "glm53_flash_preserve_thinking_max",
+    "glm53_flash_low",
+    "glm53_flash_high",
+    "glm53_flash_max",
 }
 # The original and fast-tokenizer save_pretrained forms are byte-identical.
 GLM5_TOKENIZER_JSON_SHA256 = frozenset({"19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d"})

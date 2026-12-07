@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.45 (2026-12-07)
+
+Full Changelog: [v1.2.44...v1.2.45](https://github.com/fw-ai-external/python-sdk/compare/v1.2.44...v1.2.45)
+
+### Features
+* **training-sdk:** recognize the `glm53_flash_low`, `glm53_flash_high` and `glm53_flash_max` renderer names as GLM 5 names in tokenizer checks, like the other GLM 5.3 Flash renderers.
+
 ## 1.2.44 (2026-12-07)
 
 Full Changelog: [v1.2.43...v1.2.44](https://github.com/fw-ai-external/python-sdk/compare/v1.2.43...v1.2.44)
