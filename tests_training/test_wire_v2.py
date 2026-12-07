@@ -921,7 +921,8 @@ def test_v2_future_pending_metadata_then_result(connect, caplog):
     assert np.isinf(result.loss_fn_outputs[0]["logprobs"].to_numpy()[0])
     fb_polls = [allow for request_id, allow in trainer.retrievals if request_id == "req-1"]
     assert fb_polls == [True, True, True, False]
-    assert any("waiting for a checkpoint to load: restoring step-4" in r.message for r in caplog.records)
+    # A request that names no checkpoint is named by its id.
+    assert any("req-1 is waiting for a checkpoint to load: restoring step-4" in r.message for r in caplog.records)
 
 
 @pytest.mark.parametrize(
@@ -962,10 +963,15 @@ def test_v2_future_progress_is_logged(
     caplog.set_level(logging.INFO)
     if operation == "save_weights":
         client.save_state("step-1").result(timeout=10)
+        request_type = "SaveWeights"
     else:
-        client.load_state("step-1").result(timeout=10)
+        client.load_state("cross_job://source-job/step-1").result(timeout=10)
+        request_type = "LoadWeights"
     messages = [r.getMessage() for r in caplog.records]
-    progress = [m.partition("is in progress: ")[2] for m in messages if "is in progress" in m]
+    progress_lines = [m for m in messages if "is in progress" in m]
+    # Each line names the checkpoint, not the request id; a load names the last part of its ref.
+    assert all(m.startswith(f"{request_type} step-1 is in progress: ") for m in progress_lines), progress_lines
+    progress = [m.partition("is in progress: ")[2] for m in progress_lines]
     # Each stage's start and each new tenth, instead of the load's message; a poll within the same tenth is
     # logged at most once a minute.
     expected = [label, f"{label}: 42%", f"{label}: 97%"]

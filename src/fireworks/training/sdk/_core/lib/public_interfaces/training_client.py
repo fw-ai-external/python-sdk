@@ -851,6 +851,7 @@ class TrainingClient(TelemetryProvider):
                 request_start_time=start_time,
                 request_type="SaveWeights",
                 queue_state_observer=self._queue_state_logger,
+                checkpoint=name,
             )
 
         return self._submit_operation(_save_state_async())
@@ -901,6 +902,7 @@ class TrainingClient(TelemetryProvider):
                 request_start_time=start_time,
                 request_type="LoadWeights",
                 queue_state_observer=self._queue_state_logger,
+                checkpoint=path,
             )
 
         return self._submit_operation(_load_state_async())
@@ -1005,6 +1007,7 @@ class TrainingClient(TelemetryProvider):
                 request_start_time=start_time,
                 request_type="SaveWeightsForSampler",
                 queue_state_observer=self._queue_state_logger,
+                checkpoint=name,
             )
             return result
 
