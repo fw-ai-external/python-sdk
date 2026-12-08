@@ -579,6 +579,23 @@ def test_k25_text_only_alias_uses_canonical_pin(monkeypatch: pytest.MonkeyPatch)
     assert calls[0]["revision"] == "2426b45b6af0da48d0dcce71bbce6225e5c73adc"
 
 
+@pytest.mark.parametrize("offline", [False, True])
+def test_hub_offline_mode_resolves_the_pin_from_the_cache(offline: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A baked image sets HF_HUB_OFFLINE; a commit pin must not list the repo tree then.
+    calls = []
+
+    def download(**kwargs: Any) -> None:
+        calls.append(kwargs)
+        raise RuntimeError("data-only boundary reached")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    monkeypatch.setattr(huggingface_hub.constants, "is_offline_mode", lambda: offline, raising=False)
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", offline)
+    with pytest.raises(RuntimeError, match="data-only"):
+        native.load_k2_tokenizer("moonshotai/Kimi-K2.5")
+    assert calls[0]["local_files_only"] is offline
+
+
 def test_k27_original_default_media_specials(monkeypatch: pytest.MonkeyPatch) -> None:
     source = _profile_source(K27, PROFILES[K27].revision)
     config = json.loads((source / "tokenizer_config.json").read_text())
