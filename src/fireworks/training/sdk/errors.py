@@ -148,6 +148,42 @@ class FreeTierError(TrainingAPIError):
     """Non-retryable training-tier refusal; ``reason`` names the cause."""
 
 
+FREE_TIER_RATE_LIMITED = "FREE_TIER_RATE_LIMITED"
+FREE_TIER_RATE_LIMIT_NOTICE = "Free tier rate limit hit; retrying. Paid runs have higher limits."
+_REJECTION_REASON_HEADER = "Fireworks-Rejection-Reason"
+
+
+def _is_free_tier_rate_limited(response: httpx.Response, body: Any = None) -> bool:
+    """Whether ``response`` is the gateway's retryable free-tier rate limit.
+
+    The rollout limiter names the reason in a response header; a Training API
+    error body may carry it as an ErrorInfo reason instead.
+    """
+    if response.status_code != 429:
+        return False
+    if response.headers.get(_REJECTION_REASON_HEADER) == FREE_TIER_RATE_LIMITED:
+        return True
+    if body is None:
+        try:
+            body = response.json()
+        except Exception:
+            return False
+    return _tier_reason(body)[0] == FREE_TIER_RATE_LIMITED
+
+
+class _FreeTierRateLimitNotice:
+    """Logs :data:`FREE_TIER_RATE_LIMIT_NOTICE` the first time a client hits the free-tier rate limit."""
+
+    def __init__(self) -> None:
+        self.warned = False
+
+    def observe(self, response: httpx.Response, body: Any = None) -> None:
+        if self.warned or not _is_free_tier_rate_limited(response, body):
+            return
+        self.warned = True
+        logger.warning(FREE_TIER_RATE_LIMIT_NOTICE)
+
+
 HTTP_STATUS_HINTS: dict[int, str] = {
     400: "Check that all request parameters are valid.",
     401: (
@@ -246,15 +282,21 @@ def parse_training_api_error(
     return error
 
 
-def _free_tier_error(body: Any, *, status_code: int | None) -> FreeTierError | None:
+def _tier_reason(body: Any) -> tuple[str | None, dict[str, str], Mapping[str, Any] | None]:
+    """ErrorInfo reason (or v2 ``error_class``), metadata and error object of ``body``."""
     if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping):
         body = body["error"]
     if not isinstance(body, Mapping):
-        return None
+        return None, {}, None
     reason, metadata = _compatibility_error_info(dict(body))
     if reason is None and isinstance(ec := body.get("error_class"), str):
         reason = ec.upper()
-    if not is_free_tier_reason(reason):
+    return reason, metadata, body
+
+
+def _free_tier_error(body: Any, *, status_code: int | None) -> FreeTierError | None:
+    reason, metadata, body = _tier_reason(body)
+    if body is None or not is_free_tier_reason(reason):
         return None
     msg = body.get("message") or body.get("detail")
     return FreeTierError(msg if isinstance(msg, str) and msg else reason, status_code=status_code, reason=reason, metadata=metadata)
