@@ -134,6 +134,10 @@ TRAINING_RELEASE_CHANNEL_ENV = "FIREWORKS_TRAINING_RELEASE_CHANNEL"
 TRAINING_RELEASE_CHANNEL_HEADER = "Fireworks-Release-Channel"
 TRAINING_TIER_ENV = "FIREWORKS_TRAINING_TIER"
 TRAINING_TIER_HEADER = "Fireworks-Training-Tier"
+FREE_TIER_RUN_NOTICE = (
+    "Free tier run: lower rate limits and slower than paid; it can wait behind paid work. "
+    "Use training_tier='paid' for a faster run."
+)
 FIRETITAN_TINKER_CLIENT_CONFIG: dict[str, bool] = {
     "parallel_fwdbwd_chunks": True,
     "proto_write_fwdbwd": False,
@@ -4704,7 +4708,9 @@ class FiretitanServiceClient(ServiceClient):
                 future,
                 request_start_time=start,
                 request_type="CreateModel",
-                queue_state_observer=QueueStateLogger(base_model, "Model creation"),
+                queue_state_observer=QueueStateLogger(
+                    base_model, "Model creation", free_tier=run_tier is TrainingTier.FREE
+                ),
             ).result_async()
 
         response = self.holder.run_coroutine_threadsafe(_create()).result()
@@ -4716,6 +4722,8 @@ class FiretitanServiceClient(ServiceClient):
             lora_rank,
             run_tier.value if run_tier else "server default",
         )
+        if run_tier is TrainingTier.FREE:
+            logger.warning(FREE_TIER_RUN_NOTICE)
 
         training_client = FiretitanTrainingClient(
             holder=self.holder,
@@ -4738,6 +4746,7 @@ class FiretitanServiceClient(ServiceClient):
             rdma_weight_sync_enabled=response.rdma_weight_sync_enabled,
         )
         training_client._wire_state = wire_state
+        training_client._queue_state_logger.free_tier = run_tier is TrainingTier.FREE
         self._training_clients.append(training_client)
         return training_client
 

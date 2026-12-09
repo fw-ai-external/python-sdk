@@ -20,6 +20,7 @@ import httpx
 
 from fireworks.training.sdk import types
 from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
+from fireworks.training.sdk.errors import _FreeTierRateLimitNotice
 from fireworks.training.sdk._core._client import AsyncTrainingHTTPClient, resolve_training_base_url
 from fireworks.training.sdk._core._version import PROTOCOL_CLIENT_VERSION as sdk_version
 from fireworks.training.sdk._core._exceptions import TrainingError, APIStatusError, APIConnectionError
@@ -240,6 +241,8 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
         else:
             self._api_key = resolve_api_key(api_key)
         self._constructor_kwargs = dict(kwargs)
+        # Not in _constructor_kwargs: those are JSON-serialized for shadow holders.
+        self._free_tier_rate_limit_notice = _FreeTierRateLimitNotice()
         self._loop: asyncio.AbstractEventLoop = _internal_client_holder_thread_singleton.get_loop()
         self._closed = False
         self._transport_closed = False
@@ -565,7 +568,11 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
         *,
         client_config: types.ClientConfigResponse | None = None,
     ) -> ClientConnectionPool:
-        kwargs = {**self._constructor_kwargs, "_auth": auth}
+        kwargs = {
+            **self._constructor_kwargs,
+            "_auth": auth,
+            "_free_tier_rate_limit_notice": self._free_tier_rate_limit_notice,
+        }
         if client_config is not None:
             kwargs["_client_config"] = client_config
         return ClientConnectionPool(self.get_loop(), max_requests_per_client, kwargs)

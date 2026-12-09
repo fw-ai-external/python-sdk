@@ -25,6 +25,7 @@ from fireworks.training.sdk.errors import (
     DOCS_SDK,
     format_sdk_error,
     parse_retry_after,
+    _FreeTierRateLimitNotice,
     _is_serverless_gateway_url,
     _attach_training_error_source,
     _serverless_gateway_source_error,
@@ -372,6 +373,7 @@ class DeploymentSampler(_RestClient):
         self._recent_metrics: deque[ServerMetrics] = deque(maxlen=_RECENT_METRICS_MAX)
         self._diagnostic_metrics: deque[tuple[float, ServerMetrics]] = deque(maxlen=_DIAGNOSTIC_METRICS_MAX)
         self._warned_missing_sampling_logprob_fallback = False
+        self._free_tier_rate_limit_notice = _FreeTierRateLimitNotice()
         # Optional non-sensitive identity (session/run/checkpoint/step) attached
         # to the structured error so a failure is attributable. A plain dict;
         # only recognized keys survive. Unset simply means no extra context.
@@ -386,7 +388,7 @@ class DeploymentSampler(_RestClient):
     def _copy_for_r3_binding(self, *, backend_managed_concurrency: bool = False) -> DeploymentSampler:
         # Each binding owns its HTTP clients: closing or collecting another
         # handle must not close this one's transports or change its protocol.
-        return DeploymentSampler(
+        bound = DeploymentSampler(
             inference_url=self.base_url,
             model=self.model,
             api_key=None if self._workload_identity_auth is not None else self.api_key,
@@ -397,6 +399,9 @@ class DeploymentSampler(_RestClient):
             request_context=self._request_context,
             backend_managed_concurrency=backend_managed_concurrency or self.concurrency_controller is None,
         )
+        # One free-tier rate-limit notice per sampler, shared with its bindings.
+        bound._free_tier_rate_limit_notice = self._free_tier_rate_limit_notice
+        return bound
 
     def negotiate_routing_matrix_format(self, trainer_format: RoutingMatrixFormat | None, store_id: str | None) -> None:
         """Bind the trainer's shared store when it supports Parquet replay."""
@@ -1665,6 +1670,11 @@ class DeploymentSampler(_RestClient):
                 self._attach_attempt_context(terminal, logical_request_id, attempt, server_attempts)
                 raise terminal from transient
 
+            if wire_status == 429 and isinstance(response, httpx.Response):
+                notice = getattr(self, "_free_tier_rate_limit_notice", None)
+                if notice is None:
+                    notice = self._free_tier_rate_limit_notice = _FreeTierRateLimitNotice()
+                notice.observe(response)
             diagnostic = (
                 self._timeout_diagnostic(
                     label,
