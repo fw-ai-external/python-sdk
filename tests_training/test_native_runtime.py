@@ -16,6 +16,7 @@ from fireworks.training import sdk
 from fireworks.training.sdk.types import ClientConfigResponse
 from fireworks.training.sdk._core._client import AsyncTrainingHTTPClient
 from fireworks.training.sdk._core._version import __version__
+from fireworks.training.sdk._core._exceptions import BadRequestError
 from fireworks.training.sdk._core.lib._auth_token_provider import resolve_auth_provider
 from fireworks.training.sdk._core.lib.internal_client_holder import InternalClientHolder
 
@@ -212,6 +213,41 @@ def test_native_http_requests_keep_training_protocol_user_agent() -> None:
         assert observed == ["AsyncTinker/Python 0.23.0"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("model_path", "client_timeout", "read_timeout"),
+    [(None, None, 60.0), ("tinker://run/weights/sampler", None, 150.0), ("tinker://run/weights/sampler", 180.0, 180.0)],
+)
+def test_sampling_session_read_timeout(
+    monkeypatch: pytest.MonkeyPatch, model_path: str | None, client_timeout: float | None, read_timeout: float
+) -> None:
+    monkeypatch.setenv("TINKER_TELEMETRY", "0")
+    observed: list[float] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/create_sampling_session"
+        observed.append(request.extensions["timeout"]["read"])
+        return httpx.Response(400, json={"detail": "sampler checkpoint was not found"})
+
+    options = {"timeout": client_timeout} if client_timeout is not None else {}
+    holder = InternalClientHolder(
+        api_key="fw-test",
+        base_url="https://trainer.test",
+        session_id="ts-test",
+        _reserved_session=True,
+        _client_config={"use_pyqwest_transport": False},
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(receive)),
+        **options,
+    )
+    try:
+        with pytest.raises(BadRequestError, match="sampler checkpoint was not found"):
+            holder.run_coroutine_threadsafe(
+                holder._create_sampling_session(model_path=model_path, base_model=None if model_path else "base")
+            ).result(timeout=5)
+    finally:
+        holder.close()
+    assert observed == [read_timeout]
 
 
 def test_native_auth_does_not_implicitly_run_a_credential_command(monkeypatch) -> None:

@@ -23,6 +23,7 @@ from fireworks.training.sdk._wire import codec as wire_codec, transport as wire,
 from fireworks.training.sdk.errors import _FreeTierRateLimitNotice
 from fireworks.training.sdk._core._client import AsyncTrainingHTTPClient, resolve_training_base_url
 from fireworks.training.sdk._core._version import PROTOCOL_CLIENT_VERSION as sdk_version
+from fireworks.training.sdk._core._constants import DEFAULT_TIMEOUT
 from fireworks.training.sdk._core._exceptions import TrainingError, APIStatusError, APIConnectionError
 from fireworks.training.sdk._wire.negotiation import WireState
 from fireworks.training.sdk._core.lib._jwt_auth import JwtAuthProvider
@@ -49,6 +50,7 @@ T = TypeVar("T")
 
 MAX_REQUESTS_PER_HTTPX_CLIENT = 50
 MAX_CONNECTION_ERROR_RETRIES = 16
+CHECKPOINT_SAMPLING_SESSION_READ_TIMEOUT_S = 150.0
 
 BILLING_EXCEPTION_LOGGING_INTERVAL_SEC = 60
 BILLING_EXCEPTION_RESET_DURATION_SEC = 60 * 5
@@ -494,7 +496,13 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
                 model_path=model_path,
                 base_model=base_model,
             )
-            result = await client.service.create_sampling_session(request=request)
+            timeout = client.timeout
+            if model_path is not None and timeout == DEFAULT_TIMEOUT:
+                # The serverless rollout host can wait 120s for checkpoint readiness.
+                timeout = httpx.Timeout(
+                    **{**DEFAULT_TIMEOUT.as_dict(), "read": CHECKPOINT_SAMPLING_SESSION_READ_TIMEOUT_S}
+                )
+            result = await client.service.create_sampling_session(request=request, timeout=timeout)
             return result.sampling_session_id
 
     async def _start_heartbeat(self) -> asyncio.Task[None]:
