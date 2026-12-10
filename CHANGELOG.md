@@ -7,6 +7,9 @@ Full Changelog: [v1.2.44...v1.2.45](https://github.com/fw-ai-external/python-sdk
 ### Features
 * **training-sdk:** recognize the `glm53_flash_low`, `glm53_flash_high` and `glm53_flash_max` renderer names as GLM 5 names in tokenizer checks, like the other GLM 5.3 Flash renderers.
 
+### Bug Fixes
+* **training-sdk:** allow checkpoint-backed sampling sessions up to 150 seconds of HTTP read time by default, so checkpoint restore and not-found responses are not masked by the general 60-second timeout.
+
 ## 1.2.44 (2026-12-07)
 
 Full Changelog: [v1.2.43...v1.2.44](https://github.com/fw-ai-external/python-sdk/compare/v1.2.43...v1.2.44)

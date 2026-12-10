@@ -432,6 +432,9 @@ class ServiceClient(TelemetryProvider):
     ) -> SamplingClient:
         """Create a SamplingClient for text generation.
 
+        Sampling sessions created from saved weights use a default HTTP read
+        timeout of 150 seconds to allow for checkpoint availability or restore.
+
         Args:
         - `model_path`: Path to saved model weights (e.g., "tinker://run-id/weights/checkpoint-001")
         - `base_model`: Name of base model to use (e.g., "Qwen/Qwen3-8B")
