@@ -218,6 +218,34 @@ class TestReferenceManagedConfig:
         reference = _reference_managed_config(config)
         assert reference.trainer_replica_count is None
 
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["--cpu-engine=rust", "--split-frontend", "--no-compile", "--opaque=--split-frontend"],
+            ["--cpu-engine=rust --split-frontend --no-compile", "--opaque=--split-frontend"],
+        ],
+    )
+    def test_reference_omits_policy_job_split_frontend_marker(self, args):
+        from fireworks.training.sdk.trainer import TrainerJobManager
+
+        config = _policy_config(extra_args=args)
+        reference = _reference_managed_config(config)
+
+        def request_args(cfg):
+            job = managed_module._build_trainer_job_config(
+                cfg, max_context_length=None, profile_training_shape="ts-policy"
+            )
+            return TrainerJobManager._build_trainer_create_payload(job)["trainingConfig"]["extraArgs"]
+
+        assert request_args(config) == [
+            "--cpu-engine=rust",
+            "--split-frontend",
+            "--no-compile",
+            "--opaque=--split-frontend",
+        ]
+        assert request_args(reference) == ["--cpu-engine=rust", "--no-compile", "--opaque=--split-frontend"]
+        assert config.extra_args == args
+
     def test_reference_preserves_opaque_trainer_args(self):
         config = _policy_config(reference_training_shape_id="ts-ref", extra_args=["--test-flag"])
         reference = _reference_managed_config(config)
@@ -844,7 +872,7 @@ class TestManagedProvisioning:
         _validate_reference_training_shape(FakeTrainerManager(), reference)
 
     def test_full_param_reference_accepts_forward_only_trainer_shape(self):
-        config = _policy_config( reference_training_shape_id="ts-ref-forward-only")
+        config = _policy_config(reference_training_shape_id="ts-ref-forward-only")
         reference = _reference_managed_config(config)
         assert reference.lora_rank == 0
         assert reference.forward_only is True
