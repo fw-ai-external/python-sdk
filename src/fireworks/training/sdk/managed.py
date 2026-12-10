@@ -22,6 +22,7 @@ from fireworks.training.sdk.trainer import (
     TrainerJobManager,
     TrainerServiceEndpoint,
     _new_trainer_job_id,
+    _trainer_arg_tokens,
 )
 from fireworks.training.sdk._constants import (
     POLL_INTERVAL_S,
@@ -749,6 +750,17 @@ def _reference_managed_config(config: _ManagedTinkerConfig) -> _ManagedTinkerCon
     the parent config explicitly keeps them for a later reattach phase.
     """
     reference_shape = config.reference_training_shape_id
+    reference_args = config.extra_args
+    if reference_args and any("--split-frontend" in _trainer_arg_tokens(arg) for arg in reference_args):
+        # Retain every opaque argument unless its SDK-expanded tokens contain
+        # the explicit topology option for the policy job.
+        reference_args = []
+        for arg in config.extra_args:
+            tokens = _trainer_arg_tokens(arg)
+            if "--split-frontend" in tokens:
+                reference_args.extend(token for token in tokens if token != "--split-frontend")
+            else:
+                reference_args.append(arg)
     return replace(
         config,
         training_shape_id=reference_shape,
@@ -763,6 +775,7 @@ def _reference_managed_config(config: _ManagedTinkerConfig) -> _ManagedTinkerCon
         optimizer=None,
         reference_required=False,
         trainer_replica_count=None,
+        extra_args=reference_args,
         cleanup_trainer_on_close=config.cleanup_reference_trainer_on_close,
     )
 

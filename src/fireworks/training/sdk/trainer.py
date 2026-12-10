@@ -475,6 +475,10 @@ class TrainerJobConfig:
             raise ValueError("\n".join(errors))
 
 
+def _trainer_arg_tokens(arg: str) -> list[str]:
+    return arg.split() if " " in arg else [arg]
+
+
 class TrainerJobManager(FireworksClient):
     """Manages trainer job lifecycle via Fireworks REST API.
 
@@ -652,13 +656,7 @@ class TrainerJobManager(FireworksClient):
         if config.region:
             training_config["region"] = config.region
         if config.extra_args:
-            flat = []
-            for arg in config.extra_args:
-                if " " in arg:
-                    flat.extend(arg.split())
-                else:
-                    flat.append(arg)
-            training_config["extraArgs"] = flat
+            training_config["extraArgs"] = [token for arg in config.extra_args for token in _trainer_arg_tokens(arg)]
         if config.extra_values:
             payload["extraValues"] = dict(config.extra_values)
         if config.forward_only:
