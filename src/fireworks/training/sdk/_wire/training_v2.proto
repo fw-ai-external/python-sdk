@@ -512,6 +512,17 @@ message FuturePending {
   // Empty while the call runs no such I/O. It never changes checkpoint_loading
   // or message.
   string progress = 3;
+  // Present for accepted operations on a multi-LoRA trainer.
+  FutureQueueSnapshot queue_snapshot = 4;
+}
+
+message FutureQueueSnapshot {
+  // The scheduler dispatched this request; queue estimates no longer apply.
+  bool running = 1;
+  reserved 2;
+  reserved "requests_ahead";
+  // Approximate time until dispatch, when the trainer can estimate it.
+  optional double estimated_wait_seconds = 3;
 }
 
 message FutureMetadata {
