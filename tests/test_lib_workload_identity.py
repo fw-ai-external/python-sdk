@@ -79,6 +79,7 @@ def test_client_exchanges_file_token_and_sends_key(respx_mock: MockRouter, tmp_p
     api = respx_mock.get(f"{BASE_URL}/v1/ping").mock(return_value=httpx.Response(200, json={}))
     client = Fireworks(
         base_url=BASE_URL,
+        account_id="acct-1",
         workload_identity={"provider": file_token_provider(token_file), "service_account_id": "sa-1"},
     )
 
@@ -92,7 +93,7 @@ def test_client_exchanges_file_token_and_sends_key(respx_mock: MockRouter, tmp_p
         "grant_type": wi.TOKEN_EXCHANGE_GRANT_TYPE,
         "subject_token": SUBJECT,
         "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
-        "service_account_id": "sa-1",
+        "service_account_id": "accounts/acct-1/users/sa-1",
     }
     assert [sent(api, i).headers["authorization"] for i in range(2)] == [f"Bearer {ISSUED_A}"] * 2
 
@@ -366,3 +367,129 @@ async def test_exchange_uses_client_http_settings(respx_mock: MockRouter, monkey
     )
     await async_client.get("/v1/ping", cast_to=httpx.Response)
     assert [sent(exchange, i).headers.get("x-corp-proxy") for i in range(2)] == ["sync", "async"]
+
+
+def test_account_id_in_workload_identity_qualifies_bare_selectors(respx_mock: MockRouter) -> None:
+    exchange = respx_mock.post(TOKEN_URL).mock(return_value=granted(ISSUED_A))
+    auth = make_auth(
+        account_id="my-acct",
+        identity_provider_id="ci-deploy",
+        service_account_id="ci-sa",
+    )
+    assert auth.get_token() == ISSUED_A
+
+    body = json.loads(sent(exchange).content)
+    assert body["identity_provider_id"] == "accounts/my-acct/workloadIdentityBindings/ci-deploy"
+    assert body["service_account_id"] == "accounts/my-acct/users/ci-sa"
+    assert "account_id" not in body
+
+
+async def test_client_account_id_and_env_qualify_bare_selectors(
+    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FW_TEST_SUBJECT", SUBJECT)
+    monkeypatch.setenv("FIREWORKS_ACCOUNT_ID", "env-acct")
+    exchange = respx_mock.post(TOKEN_URL).mock(return_value=granted(ISSUED_A))
+    respx_mock.get(f"{BASE_URL}/v1/ping").mock(return_value=httpx.Response(200, json={}))
+
+    sync_client = Fireworks(
+        base_url=BASE_URL,
+        workload_identity={
+            "provider": env_token_provider("FW_TEST_SUBJECT"),
+            "identity_provider_id": "b-env",
+        },
+    )
+    assert sync_client.auth_headers == {"Authorization": f"Bearer {ISSUED_A}"}
+
+    async_client = AsyncFireworks(
+        base_url=BASE_URL,
+        account_id="client-acct",
+        workload_identity={
+            "provider": env_token_provider("FW_TEST_SUBJECT"),
+            "account_id": "wif-acct",
+            "identity_provider_id": "b-override",
+        },
+        http_client=DefaultAsyncHttpxClient(),
+    )
+    await async_client.get("/v1/ping", cast_to=httpx.Response)
+
+    assert json.loads(sent(exchange, 0).content)["identity_provider_id"] == (
+        "accounts/env-acct/workloadIdentityBindings/b-env"
+    )
+    assert json.loads(sent(exchange, 1).content)["identity_provider_id"] == (
+        "accounts/wif-acct/workloadIdentityBindings/b-override"
+    )
+
+
+def test_fully_qualified_selectors_sent_unchanged(respx_mock: MockRouter) -> None:
+    exchange = respx_mock.post(TOKEN_URL).mock(return_value=granted(ISSUED_A))
+    binding_name = "accounts/acct-a/workloadIdentityBindings/ci-deploy"
+    sa_name = "accounts/acct-a/users/ci-sa"
+    auth = make_auth(
+        account_id="acct-b",
+        identity_provider_id=binding_name,
+        service_account_id=sa_name,
+    )
+    assert auth.get_token() == ISSUED_A
+
+    body = json.loads(sent(exchange).content)
+    assert body["identity_provider_id"] == binding_name
+    assert body["service_account_id"] == sa_name
+
+
+def test_bare_selector_without_account_id_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FIREWORKS_ACCOUNT_ID", raising=False)
+    monkeypatch.setenv("FW_TEST_SUBJECT", SUBJECT)
+    with pytest.raises(WorkloadIdentityError, match="accounts/<account>/workloadIdentityBindings/ci-deploy"):
+        make_auth(identity_provider_id="ci-deploy")
+    with pytest.raises(WorkloadIdentityError, match="accounts/<account>/users/ci-sa"):
+        make_auth(service_account_id="ci-sa")
+    with pytest.raises(WorkloadIdentityError, match="accounts/<account>/workloadIdentityBindings/ci-deploy"):
+        Fireworks(
+            base_url=BASE_URL,
+            workload_identity={
+                "provider": env_token_provider("FW_TEST_SUBJECT"),
+                "identity_provider_id": "ci-deploy",
+            },
+        )
+
+
+def test_invalid_account_id_with_slash_raises() -> None:
+    with pytest.raises(WorkloadIdentityError, match="Invalid account_id"):
+        make_auth(account_id="accounts/my-acct", identity_provider_id="ci-deploy")
+
+
+def test_mixed_qualified_and_bare_selector_uses_qualified_account(
+    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FW_TEST_SUBJECT", SUBJECT)
+    monkeypatch.setenv("FIREWORKS_ACCOUNT_ID", "request-acct")
+    exchange = respx_mock.post(TOKEN_URL).mock(return_value=granted(ISSUED_A))
+
+    client = Fireworks(
+        base_url=BASE_URL,
+        workload_identity={
+            "provider": env_token_provider("FW_TEST_SUBJECT"),
+            "identity_provider_id": "accounts/auth-acct/workloadIdentityBindings/b1",
+            "service_account_id": "sa1",
+        },
+    )
+    assert client.auth_headers == {"Authorization": f"Bearer {ISSUED_A}"}
+    body = json.loads(sent(exchange).content)
+    assert body["identity_provider_id"] == "accounts/auth-acct/workloadIdentityBindings/b1"
+    assert body["service_account_id"] == "accounts/auth-acct/users/sa1"
+
+
+def test_direct_auth_falls_back_to_fireworks_account_id_env(
+    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FIREWORKS_ACCOUNT_ID", "env-acct")
+    exchange = respx_mock.post(TOKEN_URL).mock(return_value=granted(ISSUED_A))
+
+    auth = make_auth(identity_provider_id="ci-deploy", service_account_id="ci-sa")
+    assert auth.get_token() == ISSUED_A
+
+    body = json.loads(sent(exchange).content)
+    assert body["identity_provider_id"] == "accounts/env-acct/workloadIdentityBindings/ci-deploy"
+    assert body["service_account_id"] == "accounts/env-acct/users/ci-sa"
+    assert "account_id" not in body

@@ -137,9 +137,10 @@ from fireworks import Fireworks
 from fireworks.lib.workload_identity import file_token_provider
 
 client = Fireworks(
+    account_id="my-account",
     workload_identity={
         "provider": file_token_provider("/var/run/secrets/tokens/fireworks"),
-        "service_account_id": "my-service-account",  # optional; must match the configured binding
+        "identity_provider_id": "accounts/my-account/workloadIdentityBindings/my-binding",
     },
 )
 ```
