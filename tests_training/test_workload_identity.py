@@ -41,8 +41,8 @@ from fireworks.training.sdk._core.lib.public_interfaces.sampling_client import S
 def _make_wif(
     *,
     subject_token: str = "eyJhbGciOiJSUzI1NiJ9.subject.sig",
-    identity_provider_id: str = "prov-k8s",
-    service_account_id: str = "sa-train",
+    identity_provider_id: str = "accounts/test-acct/workloadIdentityBindings/prov-k8s",
+    service_account_id: str = "accounts/test-acct/users/sa-train",
     refresh_buffer_seconds: float | None = None,
     token_exchange_url: str | None = None,
 ) -> WorkloadIdentity:
@@ -258,6 +258,18 @@ class TestWorkloadIdentityAuthProvider:
         provider = WorkloadIdentityAuthProvider(_make_wif())
         with pytest.raises(TypeError, match="cannot be pickled"):
             pickle.dumps(provider)
+
+    def test_resolve_auth_provider_qualifies_bare_selectors_from_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("FIREWORKS_ACCOUNT_ID", "env-train-acct")
+        provider = resolve_auth_provider(
+            None,
+            enforce_cmd=False,
+            workload_identity=_make_wif(identity_provider_id="prov-k8s", service_account_id="sa-train"),
+        )
+        assert isinstance(provider, WorkloadIdentityAuthProvider)
+        body = provider.auth._request_body()
+        assert body["identity_provider_id"] == "accounts/env-train-acct/workloadIdentityBindings/prov-k8s"
+        assert body["service_account_id"] == "accounts/env-train-acct/users/sa-train"
 
 
 class TestAsyncTrainingHTTPClientWif:

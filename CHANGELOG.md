@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.45 (2026-12-10)
+## 1.2.45 (2026-12-11)
 
 Full Changelog: [v1.2.44...v1.2.45](https://github.com/fw-ai-external/python-sdk/compare/v1.2.44...v1.2.45)
 

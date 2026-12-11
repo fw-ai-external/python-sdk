@@ -34,6 +34,10 @@ SUBJECT_TOKEN_TYPES = {
     "id": "urn:ietf:params:oauth:token-type:id_token",
 }
 _TARGET_FIELDS = ("audience", "resource", "client_id", "identity_provider_id", "service_account_id")
+_QUALIFIED_SELECTOR_COLLECTIONS = {
+    "identity_provider_id": "workloadIdentityBindings",
+    "service_account_id": "users",
+}
 
 
 class WorkloadIdentityError(FireworksError):
@@ -59,9 +63,15 @@ class SubjectTokenProvider(TypedDict):
 
 
 class WorkloadIdentity(TypedDict, total=False):
-    """Optional target fields must name the identity binding configured on Fireworks."""
+    """Optional target fields must name the identity binding configured on Fireworks.
+
+    Pass fully qualified names (`accounts/<account>/workloadIdentityBindings/<id>` or
+    `accounts/<account>/users/<id>`), or set `account_id` (here, on the `Fireworks`
+    client, or via `FIREWORKS_ACCOUNT_ID`) so bare IDs are qualified automatically.
+    """
 
     provider: Required[SubjectTokenProvider]
+    account_id: str
     identity_provider_id: str
     service_account_id: str
     audience: str
@@ -127,6 +137,50 @@ def _current_async_loop() -> asyncio.AbstractEventLoop | None:
         return None
 
 
+def _account_from_qualified_selector(value: str, collection: str) -> str | None:
+    parts = value.split("/")
+    if len(parts) == 4 and parts[0] == "accounts" and parts[1] and parts[2] == collection and parts[3]:
+        return parts[1]
+    return None
+
+
+def _resolve_target_fields(
+    workload_identity: WorkloadIdentity,
+    account_id: str | None = None,
+) -> dict[str, str]:
+    sibling_account: str | None = None
+    for selector_field, selector_collection in _QUALIFIED_SELECTOR_COLLECTIONS.items():
+        selector_value = workload_identity.get(selector_field)  # type: ignore[literal-required]
+        if isinstance(selector_value, str) and selector_value:
+            sibling_account = _account_from_qualified_selector(selector_value, selector_collection)
+            if sibling_account is not None:
+                break
+
+    raw_account = (
+        workload_identity.get("account_id") or sibling_account or account_id or os.environ.get("FIREWORKS_ACCOUNT_ID")
+    )
+    resolved_account = raw_account.strip() if raw_account else ""
+    if resolved_account and "/" in resolved_account:
+        raise WorkloadIdentityError(f"Invalid account_id {raw_account!r}; pass the bare account ID without '/'")
+
+    targets: dict[str, str] = {}
+    for field in _TARGET_FIELDS:
+        value = workload_identity.get(field)  # type: ignore[literal-required]
+        if not value:
+            continue
+        assert isinstance(value, str)
+        collection = _QUALIFIED_SELECTOR_COLLECTIONS.get(field)
+        if collection is not None and "/" not in value:
+            if not resolved_account:
+                raise WorkloadIdentityError(
+                    f"Bare {field}={value!r} requires an account_id to build a fully qualified name. "
+                    f"Pass 'accounts/<account>/{collection}/{value}' directly or set account_id."
+                )
+            value = f"accounts/{resolved_account}/{collection}/{value}"
+        targets[field] = value
+    return targets
+
+
 class WorkloadIdentityAuth:
     """Exchanges a workload's OIDC token for a short-lived Fireworks API key and caches it.
 
@@ -139,6 +193,7 @@ class WorkloadIdentityAuth:
         self,
         *,
         workload_identity: WorkloadIdentity,
+        account_id: str | None = None,
         token_exchange_url: str | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         http_client: httpx.Client | None = None,
@@ -149,6 +204,7 @@ class WorkloadIdentityAuth:
         if token_type not in SUBJECT_TOKEN_TYPES:
             raise WorkloadIdentityError(f"Unsupported subject token type {token_type!r}; use 'jwt' or 'id'")
         self.workload_identity = workload_identity
+        self._target_fields = _resolve_target_fields(workload_identity, account_id)
         self.token_exchange_url = (
             token_exchange_url or workload_identity.get("token_exchange_url") or DEFAULT_TOKEN_EXCHANGE_URL
         )
@@ -324,7 +380,7 @@ class WorkloadIdentityAuth:
             "subject_token": subject_token,
             "subject_token_type": SUBJECT_TOKEN_TYPES[provider["token_type"]],
         }
-        body.update({field: identity[field] for field in _TARGET_FIELDS if identity.get(field)})  # type: ignore[literal-required]
+        body.update(self._target_fields)
         return body
 
     def _post(self, body: dict[str, str]) -> httpx.Response:
