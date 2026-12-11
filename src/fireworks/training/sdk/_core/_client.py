@@ -311,12 +311,18 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
         free_tier_error = None
         try:
             if _is_serverless_gateway_url(response.request.url):
-                candidate = body if isinstance(body, Mapping) else response.json()
-                source = _serverless_gateway_source_error(candidate)
-                _attach_training_error_source(exc, source)
-                free_tier_error = _free_tier_error(candidate, status_code=response.status_code)
-                if free_tier_error is not None:
-                    _attach_training_error_source(free_tier_error, source)
+                try:
+                    candidate: Any = body if isinstance(body, Mapping) else response.json()
+                except Exception:
+                    candidate = None
+                if candidate is not None:
+                    source = _serverless_gateway_source_error(candidate)
+                    _attach_training_error_source(exc, source)
+                    free_tier_error = _free_tier_error(candidate, status_code=response.status_code)
+                    if free_tier_error is not None:
+                        _attach_training_error_source(free_tier_error, source)
+                if free_tier_error is None:
+                    self._free_tier_rate_limit_notice.observe(response, candidate if candidate is not None else {})
         except Exception:
             pass
         if free_tier_error is not None:

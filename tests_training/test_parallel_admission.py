@@ -149,7 +149,8 @@ def test_optimizer_joins_all_prior_uploads_and_refuses_failed_admission(client, 
                 raise RuntimeError("upload failed")
             return rid + 1
 
-        async def optimizer(*, request, extra_body):
+        async def optimizer(*, request, extra_body, max_retries=None):
+            assert max_retries == 0
             optimizer_sent.append(request.seq_id)
             return request.seq_id
 

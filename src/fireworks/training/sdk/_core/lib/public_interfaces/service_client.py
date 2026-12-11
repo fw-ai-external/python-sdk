@@ -86,12 +86,16 @@ class ServiceClient(TelemetryProvider):
             async def _send_request():
                 async def v1():
                     with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                        return await client.service.get_server_capabilities()
+                        return await client.service.get_server_capabilities(max_retries=0)
 
                 async def v2():
                     with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
                         response, _ = await wire.call(
-                            client, "get_server_capabilities", None, wire_pb.ServerCapabilities
+                            client,
+                            "get_server_capabilities",
+                            None,
+                            wire_pb.ServerCapabilities,
+                            max_retries=0,
                         )
                     return wire_codec.decode_server_capabilities(response)
 

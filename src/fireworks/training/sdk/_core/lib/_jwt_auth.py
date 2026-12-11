@@ -21,6 +21,7 @@ import logging
 from contextlib import AbstractContextManager, suppress
 from collections.abc import Callable
 
+from fireworks.training.sdk._core._types import NOT_GIVEN, NotGiven
 from fireworks.training.sdk._core.lib._auth_token_provider import AuthTokenProvider
 
 logger = logging.getLogger(__name__)
@@ -87,20 +88,20 @@ class JwtAuthProvider(AuthTokenProvider):
                 logger.warning("On-demand JWT refresh failed: %s", e)
                 return self._token or None
 
-    async def init(self) -> None:
+    async def init(self, *, max_retries: int | NotGiven = NOT_GIVEN) -> None:
         """Fetch a JWT (unless seeded) then start the background refresh loop.
 
         When seed_token was provided, skips the initial fetch and starts
         refreshing from the seed — useful for shadow holders that already
         have a valid JWT from the primary holder.
         """
-        token = self._token if self._token else await self._fetch()
+        token = self._token if self._token else await self._fetch(max_retries=max_retries)
         self._refresh_task = asyncio.create_task(self._refresh_loop(token))
 
-    async def _fetch(self) -> str:
+    async def _fetch(self, *, max_retries: int | NotGiven = NOT_GIVEN) -> str:
         """Exchange the current credential for a JWT via /api/v1/auth/token."""
         with self._aclient_fn() as client:
-            response = await client.service.auth_token()
+            response = await client.service.auth_token(max_retries=max_retries)
         jwt: str = response.jwt
         self._token = jwt
         return jwt

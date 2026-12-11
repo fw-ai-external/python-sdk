@@ -25,7 +25,7 @@ from fireworks.training.sdk._wire import codec as wire_codec, transport as wire,
 from fireworks.training.sdk.types import RequestErrorCategory
 from fireworks.training.sdk._core._version import __version__
 from fireworks.training.sdk.types.severity import Severity
-from fireworks.training.sdk._core._exceptions import APIError, RequestFailedError
+from fireworks.training.sdk._core._exceptions import APIError, APIStatusError, APIConnectionError, RequestFailedError
 from fireworks.training.sdk._wire.negotiation import session_wire_state
 from fireworks.training.sdk._core.lib.sync_only import sync_only
 from fireworks.training.sdk.types.generic_event import GenericEvent
@@ -47,6 +47,14 @@ FLUSH_INTERVAL: float = 10.0
 FLUSH_TIMEOUT: float = 30.0
 MAX_QUEUE_SIZE: int = 10000
 HTTP_TIMEOUT_SECONDS: float = 5.0
+MAX_SEND_ATTEMPTS: int = 3
+RETRY_BACKOFF_INITIAL_SECONDS: float = 1.0
+
+
+def _is_retryable_telemetry_error(exc: APIError) -> bool:
+    if isinstance(exc, APIStatusError):
+        return exc.status_code in (408, 429) or 500 <= exc.status_code < 600
+    return isinstance(exc, APIConnectionError)
 
 
 class Telemetry:
@@ -99,13 +107,16 @@ class Telemetry:
                 batch_size = min(MAX_BATCH_SIZE, len(self._queue))
                 events = [self._queue.popleft() for _ in range(batch_size)]
                 batch = self._batch(events)
+            sent: TelemetryResponse | None = None
             try:
-                _ = await self._send_batch_with_retry(batch)
+                sent = await self._send_batch_with_retry(batch)
             finally:
                 # increment counter even if we fail to send the batch so we're not blocking
                 # on a flush for non-APIErrors (e.g. missing API key)
                 with self._counter_lock:
                     self._flush_counter += len(events)
+            if sent is None:
+                break
 
     def _trigger_flush(self):
         if self._flush_event:
@@ -130,21 +141,24 @@ class Telemetry:
         except (TimeoutError, asyncio.CancelledError):
             return False
 
-    async def _send_batch_with_retry(self, batch: TelemetryBatch) -> TelemetryResponse:
-        while True:
+    async def _send_batch_with_retry(self, batch: TelemetryBatch) -> TelemetryResponse | None:
+        for attempt in range(MAX_SEND_ATTEMPTS):
             try:
                 return await self._send_batch(batch)
             except APIError as e:
+                should_retry = _is_retryable_telemetry_error(e) and attempt + 1 < MAX_SEND_ATTEMPTS
                 logger.warning("Failed to send telemetry batch", exc_info=e)
-                await asyncio.sleep(1)
-                continue
+                if not should_retry:
+                    return None
+                await asyncio.sleep(RETRY_BACKOFF_INITIAL_SECONDS * (2**attempt))
+        return None
 
     async def _send_batch(self, batch: TelemetryBatch) -> TelemetryResponse:
         with self._tinker_provider.aclient(ClientConnectionPoolType.TELEMETRY) as client:
 
             async def v1() -> TelemetryResponse:
                 request = _to_send_request(batch)
-                return await client.telemetry.send(request=request, timeout=HTTP_TIMEOUT_SECONDS)
+                return await client.telemetry.send(request=request, timeout=HTTP_TIMEOUT_SECONDS, max_retries=0)
 
             wire_state = session_wire_state(self._tinker_provider)
 
@@ -156,6 +170,7 @@ class Telemetry:
                     wire_pb.TelemetryResponse,
                     session_id=batch.session_id,
                     timeout=HTTP_TIMEOUT_SECONDS,
+                    max_retries=0,
                 )
                 return TelemetryResponse(status="accepted")
 

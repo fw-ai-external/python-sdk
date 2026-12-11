@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import time
+import random
 import asyncio
 import logging
 import traceback
@@ -18,6 +19,7 @@ import fireworks.training.sdk._core as core
 from fireworks.training.sdk import types
 from fireworks.training.sdk.types import RequestErrorCategory
 from fireworks.training.sdk.errors import (
+    parse_retry_after,
     _tinker_source_error,
     _copy_training_error_source,
     _attach_training_error_source,
@@ -53,6 +55,11 @@ _UNCOMPUTED = object()
 _RETRIEVE_FUTURE_HEADER_TIMEOUT_SECONDS = 45.0
 _RETRIEVE_FUTURE_BODY_IDLE_TIMEOUT_SECONDS = 45.0
 _CHECKPOINT_LOADING_LOG_INTERVAL_SECONDS = 60.0
+_BACKOFF_INITIAL_SECONDS = 0.5
+_BACKOFF_MAX_SECONDS = 30.0
+_BACKOFF_MAX_RETRY_AFTER_SECONDS = 60.0
+_BACKOFF_JITTER_FACTOR = 0.25
+_BACKOFF_MAX_EXPONENT = 10
 _PROGRESS_PERCENT = re.compile(r"(\d+)%")
 _DIAGNOSTIC_HEADERS = frozenset(
     {
@@ -147,9 +154,10 @@ _MAX_BAD_REQUEST_RETRIES = 3
 class _TransportErrorKind(Enum):
     """How the outer loop should react to a transport-layer error."""
 
-    # Immediate retry without backoff. Maps to HTTP 408/5xx.
+    # Immediate retry without backoff. Maps to HTTP 408.
     RETRY = "retry"
-    # Retry with exponential backoff. Maps to connection errors.
+    # Retry with exponential backoff. Maps to connection errors, HTTP 429/5xx,
+    # and retryable capacity 409.
     RETRY_WITH_BACKOFF = "retry_with_backoff"
     # Retry up to _MAX_BAD_REQUEST_RETRIES. Maps to bare HTTP 400, which
     # an upstream proxy may inject spuriously.
@@ -183,10 +191,21 @@ class _TransportError:
     # HTTP 408 carries queue_state in the body. Plumb it through so the
     # handler can still notify the observer.
     try_again_body: dict[str, Any] | None = None
+    # Server-advised retry delay from Retry-After, when present.
+    retry_after: float | None = None
     # Post-mortem context for terminal errors (auth headers, error body).
     response_headers: dict[str, str] | None = None
     request_headers: dict[str, str] | None = None
     response_body: object | None = None
+
+
+def _compute_backoff_delay(retries: int, retry_after: float | None = None) -> float:
+    """Compute jittered exponential backoff delay, honoring Retry-After as a bounded floor."""
+    base = min(_BACKOFF_INITIAL_SECONDS * (2 ** min(retries, _BACKOFF_MAX_EXPONENT)), _BACKOFF_MAX_SECONDS)
+    delay = base * (1.0 - _BACKOFF_JITTER_FACTOR * random.random())
+    if retry_after is not None:
+        delay = max(delay, min(retry_after, _BACKOFF_MAX_RETRY_AFTER_SECONDS))
+    return delay
 
 
 _REST_QUEUE_STATE_TO_ENUM: dict[str, QueueState] = {
@@ -213,7 +232,7 @@ def _rest_status_error_to_transport_error(e: core.APIStatusError, *, supervised_
     elif status == 410:
         kind = _TransportErrorKind.RETRYABLE_EXCEPTION
     elif 500 <= status < 600:
-        kind = _TransportErrorKind.RETRY
+        kind = _TransportErrorKind.RETRY_WITH_BACKOFF
     elif status == 429:
         # Rate limit / capacity. Back off so the retry has a chance of
         # finding the bucket refilled.
@@ -230,6 +249,8 @@ def _rest_status_error_to_transport_error(e: core.APIStatusError, *, supervised_
         and _is_retryable_capacity_409(e, str(e))
     ):
         kind = _TransportErrorKind.RETRY_WITH_BACKOFF
+
+    retry_after = parse_retry_after(e.response) if kind == _TransportErrorKind.RETRY_WITH_BACKOFF else None
 
     # Capture request/response headers + body for post-mortems on errors
     # that don't have a clean retry path: FATAL (auth/permission/not_found)
@@ -250,6 +271,7 @@ def _rest_status_error_to_transport_error(e: core.APIStatusError, *, supervised_
         detail=str(e),
         exception=e,
         try_again_body=try_again_body,
+        retry_after=retry_after,
         response_headers=response_headers,
         request_headers=request_headers,
         response_body=response_body,
@@ -284,7 +306,14 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
         self.request_start_time = request_start_time
         self.request_future_start_time = time.time()
         self.request_queue_roundtrip_time = self.request_future_start_time - request_start_time
-        self._future = self.holder.run_coroutine_threadsafe(self._result_async())
+        start_tracked = getattr(self.holder, "_start_tracked_api_future", None)
+        if start_tracked is not None:
+            self._future = start_tracked(self._result_async())
+        else:
+            self._future = self.holder.run_coroutine_threadsafe(self._result_async())
+            track_api_future = getattr(self.holder, "_track_api_future", None)
+            if track_api_future is not None:
+                track_api_future(self._future.future())
         self._queue_state_observer: QueueStateObserver | None = queue_state_observer
 
     async def _result_async(self, timeout: float | None = None) -> T:
@@ -311,7 +340,7 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
                         self._check_timeout(timeout, iteration, start_time)
                         raise
                 if isinstance(fetched, _TransportError):
-                    await self._handle_transport_error(fetched, state, iteration, start_time)
+                    await self._handle_transport_error(fetched, state, iteration, start_time, timeout=timeout)
                     continue
 
                 result = await self._handle_outcome(fetched, state, stack, iteration, start_time)
@@ -324,10 +353,16 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
         raise AssertionError("unreachable")
 
     async def _handle_transport_error(
-        self, err: _TransportError, state: _LoopState, iteration: int, start_time: float
+        self,
+        err: _TransportError,
+        state: _LoopState,
+        iteration: int,
+        start_time: float,
+        *,
+        timeout: float | None = None,
     ) -> None:
         try:
-            await self._handle_transport_error_impl(err, state, iteration, start_time)
+            await self._handle_transport_error_impl(err, state, iteration, start_time, timeout=timeout)
         except Exception as exc:
             _copy_training_error_source(exc, err.exception)
             raise
@@ -338,6 +373,8 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
         state: _LoopState,
         iteration: int,
         start_time: float,
+        *,
+        timeout: float | None = None,
     ) -> None:
         """Retry / telemetry / raise dispatch for transport errors.
         Returns (loop continues) or raises.
@@ -412,7 +449,10 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
             return
 
         if err.kind == _TransportErrorKind.RETRY_WITH_BACKOFF:
-            await asyncio.sleep(min(2**state.connection_error_retries, 30))
+            delay = _compute_backoff_delay(state.connection_error_retries, err.retry_after)
+            if timeout is not None:
+                delay = min(delay, max(0.0, timeout - (time.time() - start_time)))
+            await asyncio.sleep(delay)
             state.connection_error_retries += 1
             return
 

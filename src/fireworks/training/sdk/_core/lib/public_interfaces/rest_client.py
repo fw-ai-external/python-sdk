@@ -47,6 +47,7 @@ class RestClient(TelemetryProvider):
                         "/api/v1/weights_info",
                         body={"tinker_path": tinker_path},
                         cast_to=types.WeightsInfoResponse,
+                        options={"max_retries": 0},
                     )
 
             return await holder.execute_with_retries(send)
