@@ -487,14 +487,16 @@ class TestParallelChunkSubmission:
         client._chunked_requests = MagicMock(return_value=[(0, chunks[0]), (1, chunks[1]), (2, chunks[2])])
 
         class _Training:
-            async def forward(self, *, request, extra_body=None):
+            async def forward(self, *, request, extra_body=None, max_retries=None):
                 assert extra_body == ({"comms": "v2"} if comms == "v2" else None)
+                assert max_retries == 0
                 send_order.append(request.seq_id)
                 await asyncio.sleep(0)
                 return request.seq_id
 
-            async def forward_backward(self, *, request, extra_body=None) -> int:
+            async def forward_backward(self, *, request, extra_body=None, max_retries=None) -> int:
                 assert extra_body == ({"comms": "v2"} if comms == "v2" else None)
+                assert max_retries == 0
                 send_order.append(request.seq_id)
                 await asyncio.sleep(0)
                 return request.seq_id
@@ -816,7 +818,8 @@ class TestOptimStep:
         client._queue_state_logger = None
         client._take_turn = MagicMock(return_value=self._NoopTurn())
 
-        async def optim_step(*, request, extra_body):
+        async def optim_step(*, request, extra_body, max_retries=None):
+            assert max_retries == 0
             captured["request"] = request
             captured["extra_body"] = extra_body
             return "raw-future"
@@ -930,6 +933,7 @@ def test_weight_sync_publishes_without_checkpoint_options(method):
         "/api/v1/weight_sync",
         body={"transport": "RDMA", "model_id": "model", "seq_id": 42},
         cast_to=types.UntypedAPIFuture,
+        options={"max_retries": 0},
     )
     with pytest.raises(TypeError, match="dcp_checkpoint_save"):
         getattr(client, method)(dcp_checkpoint_save=True)
@@ -3668,7 +3672,8 @@ class TestForwardBackwardCustomEmbedding:
         captured = {}
 
         class Training:
-            async def forward(self, *, request, extra_body):
+            async def forward(self, *, request, extra_body, max_retries=None):
+                assert max_retries == 0
                 captured["request"] = request
                 captured["extra_body"] = extra_body
                 return forward_output

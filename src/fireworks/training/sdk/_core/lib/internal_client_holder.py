@@ -15,12 +15,13 @@ import contextlib
 from typing import TYPE_CHECKING, Any, TypeVar, Callable, Awaitable
 from contextlib import AbstractContextManager, contextmanager, asynccontextmanager
 from collections.abc import Coroutine, Generator
+from concurrent.futures import Future as ConcurrentFuture
 
 import httpx
 
 from fireworks.training.sdk import types
 from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
-from fireworks.training.sdk.errors import _FreeTierRateLimitNotice
+from fireworks.training.sdk.errors import parse_retry_after, _FreeTierRateLimitNotice
 from fireworks.training.sdk._core._client import AsyncTrainingHTTPClient, resolve_training_base_url
 from fireworks.training.sdk._core._version import PROTOCOL_CLIENT_VERSION as sdk_version
 from fireworks.training.sdk._core._constants import DEFAULT_TIMEOUT
@@ -54,6 +55,11 @@ CHECKPOINT_SAMPLING_SESSION_READ_TIMEOUT_S = 150.0
 
 BILLING_EXCEPTION_LOGGING_INTERVAL_SEC = 60
 BILLING_EXCEPTION_RESET_DURATION_SEC = 60 * 5
+SESSION_HEARTBEAT_PERIOD_SEC = 10
+SESSION_MISSED_HEARTBEAT_WARNING_THRESHOLD_SEC = 60 * 2
+_TERMINAL_HEARTBEAT_STATUS_CODES = frozenset({404, 410, 499})
+_CLOSE_FUTURE_DRAIN_TIMEOUT_SEC = 2.0
+_EXECUTE_WITH_RETRIES_MAX_RETRY_AFTER_SEC = 60.0
 
 
 class ClientConnectionPool:
@@ -248,6 +254,9 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
         self._loop: asyncio.AbstractEventLoop = _internal_client_holder_thread_singleton.get_loop()
         self._closed = False
         self._transport_closed = False
+        self._active_api_futures_lock: threading.Lock = threading.Lock()
+        self._active_api_futures: set[ConcurrentFuture[Any]] = set()
+        self._active_api_tasks: set[asyncio.Task[Any]] = set()
         self._client_pools: dict[ClientConnectionPoolType, ClientConnectionPool] = {}
         self._auxiliary_pools: list[ClientConnectionPool] = []
         self._sample_backoff_until: float | None = None
@@ -306,7 +315,9 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
             else:
                 # Primary holder: must have a valid JWT before proceeding.
                 self._assert_not_on_event_loop("exchange JWT")
-                self.run_coroutine_threadsafe(self.execute_with_retries(self._default_auth.init)).result()
+                self.run_coroutine_threadsafe(
+                    self.execute_with_retries(self._default_auth.init, max_retries=0)
+                ).result()
 
         if _skip_session:
             # Session-less mode: used for raw REST clients (e.g. weights-info
@@ -445,11 +456,11 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
             yield
 
     async def _session_heartbeat(self, session_id: str):
-        SESSION_HEARTBEAT_PERIOD_SEC = 10
-        SESSION_MISSED_HEARTBEAT_WARNING_THRESHOLD_SEC = 60 * 2
         last_heartbeat_time = time.monotonic()
         while True:
             await asyncio.sleep(SESSION_HEARTBEAT_PERIOD_SEC)
+            if self._closed or self._transport_closed:
+                return
 
             last_exception: str | None = None
             try:
@@ -471,9 +482,20 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
 
                     await self._wire_state.call(v1, v2)
                 last_heartbeat_time = time.monotonic()
-            except Exception as e:
+            except APIStatusError as e:
+                if e.status_code in _TERMINAL_HEARTBEAT_STATUS_CODES:
+                    logger.warning(
+                        "Stopping session heartbeat for session %s after terminal HTTP %d: %s",
+                        session_id,
+                        e.status_code,
+                        e,
+                    )
+                    return
                 last_exception = f"{type(e).__name__}: {str(e)}"
-                pass
+            except Exception as e:
+                if self._closed or self._transport_closed:
+                    return
+                last_exception = f"{type(e).__name__}: {str(e)}"
             if time.monotonic() - last_heartbeat_time > SESSION_MISSED_HEARTBEAT_WARNING_THRESHOLD_SEC:
                 logger.warning(
                     f"Session heartbeat failed for {time.monotonic() - last_heartbeat_time} seconds for session {session_id}. Last exception: {last_exception}.\n"
@@ -527,7 +549,10 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
 
         async def _once() -> types.ClientConfigResponse:
             with pool.aclient() as client:
-                return await client.service.client_config(request=types.ClientConfigRequest(sdk_version=sdk_version))
+                return await client.service.client_config(
+                    request=types.ClientConfigRequest(sdk_version=sdk_version),
+                    max_retries=0,
+                )
 
         self._auxiliary_pools.append(pool)
         return await self.execute_with_retries(_once)
@@ -649,10 +674,59 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
     ) -> AwaitableConcurrentFuture[T]:
         return AwaitableConcurrentFuture(asyncio.run_coroutine_threadsafe(coro, self.get_loop()))
 
-    def close(self) -> None:
-        if getattr(self, "_closed", True):
+    def _start_tracked_api_future(self, coro: Coroutine[Any, Any, T]) -> AwaitableConcurrentFuture[T]:
+        """Run an _APIFuture polling coroutine and track both its future and asyncio task for close()."""
+        tasks = getattr(self, "_active_api_tasks", None)
+
+        async def _tracked() -> T:
+            task = asyncio.current_task()
+            if tasks is not None and task is not None:
+                tasks.add(task)
+            try:
+                return await coro
+            finally:
+                if tasks is not None and task is not None:
+                    tasks.discard(task)
+
+        future = self.run_coroutine_threadsafe(_tracked())
+        self._track_api_future(future.future())
+        return future
+
+    def _track_api_future(self, future: ConcurrentFuture[Any]) -> None:
+        """Track an active _APIFuture polling task so close() cancels it cleanly."""
+        lock = getattr(self, "_active_api_futures_lock", None)
+        if lock is None:
             return
-        self._closed = True
+        with lock:
+            if self._closed:
+                if not self._loop.is_closed():
+                    future.cancel()
+                return
+            self._active_api_futures.add(future)
+
+        def _discard(done: ConcurrentFuture[Any]) -> None:
+            with lock:
+                self._active_api_futures.discard(done)
+
+        future.add_done_callback(_discard)
+
+    def close(self) -> None:
+        lock = getattr(self, "_active_api_futures_lock", None)
+        active_futures: list[ConcurrentFuture[Any]] = []
+        if lock is not None:
+            with lock:
+                if getattr(self, "_closed", True):
+                    return
+                self._closed = True
+                active_futures = list(self._active_api_futures)
+                self._active_api_futures.clear()
+        else:
+            if getattr(self, "_closed", True):
+                return
+            self._closed = True
+        if not self._loop.is_closed():
+            for future in active_futures:
+                future.cancel()
         task = getattr(self, "_session_heartbeat_task", None)
         if task is not None and not self._loop.is_closed():
             self._loop.call_soon_threadsafe(task.cancel)
@@ -676,6 +750,16 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
         if not self._loop.is_closed():
 
             async def close_pools() -> None:
+                tasks = list(getattr(self, "_active_api_tasks", ()))
+                for active_task in tasks:
+                    if not active_task.done() and active_task.cancelling() == 0:
+                        active_task.cancel()
+                if tasks:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(
+                            asyncio.gather(*tasks, return_exceptions=True),
+                            timeout=_CLOSE_FUTURE_DRAIN_TIMEOUT_SEC,
+                        )
                 auth = getattr(self, "_default_auth", None)
                 if isinstance(auth, JwtAuthProvider):
                     await auth.close()
@@ -752,10 +836,16 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
                     )
                 if is_retryable and elapsed_time < MAX_WAIT_TIME:
                     # Apply exponential backoff
-                    time_to_wait = min(2**attempt_count, 30)
+                    time_to_wait = float(min(2**attempt_count, 30))
+                    if isinstance(e, APIStatusError):
+                        retry_after = parse_retry_after(e.response)
+                        if retry_after is not None:
+                            time_to_wait = max(
+                                time_to_wait, min(retry_after, _EXECUTE_WITH_RETRIES_MAX_RETRY_AFTER_SEC)
+                            )
                     attempt_count += 1
                     # Don't wait too long if we're almost at the max wait time
-                    time_to_wait = min(time_to_wait, start_time + MAX_WAIT_TIME - current_time)
+                    time_to_wait = min(time_to_wait, max(0.0, start_time + MAX_WAIT_TIME - current_time))
                     await asyncio.sleep(time_to_wait)
                     continue
 
