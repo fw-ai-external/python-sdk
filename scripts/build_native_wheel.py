@@ -32,7 +32,7 @@ def build_native_wheel(output: Path) -> None:
                 "--out",
                 str(directory),
             ],
-            cwd=SDK_ROOT / "native/tito",
+            cwd=SDK_ROOT / "training/sdk/tito-native",
             check=True,
         )
         (wheel,) = directory.glob(f"*-{WHEEL_TAG}.whl")

@@ -19,3 +19,5 @@ wandb/
 uv.lock
 
 /src/fireworks/training/sdk/tito/_native.abi3.so
+/training/sdk/tito/_native*.so
+/training/sdk/tito/_native*.pyd
