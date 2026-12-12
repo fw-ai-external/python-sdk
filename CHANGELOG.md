@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.45 (2026-12-11)
+## 1.2.45 (2026-12-12)
 
 Full Changelog: [v1.2.44...v1.2.45](https://github.com/fw-ai-external/python-sdk/compare/v1.2.44...v1.2.45)
 
@@ -9,6 +9,9 @@ Full Changelog: [v1.2.44...v1.2.45](https://github.com/fw-ai-external/python-sdk
 
 ### Bug Fixes
 * **training-sdk:** allow checkpoint-backed sampling sessions up to 150 seconds of HTTP read time by default, so checkpoint restore and not-found responses are not masked by the general 60-second timeout.
+
+### Refactors
+* **training-sdk:** move the Training SDK source and TITO Rust crate under `training/sdk/`. Installation and Python import paths stay the same.
 
 ## 1.2.44 (2026-12-07)
 

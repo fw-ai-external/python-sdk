@@ -135,10 +135,18 @@ include = [
 ]
 
 [tool.hatch.build.hooks.custom]
-path = "src/fireworks/training/sdk/_build_tito_wheel.py"
+path = "training/sdk/_build_tito_wheel.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/fireworks"]
+only-include = ["src/fireworks", "training"]
+sources = { src = "", training = "fireworks/training" }
+dev-mode-dirs = ["src"]
+exclude = [
+  "/src/fireworks/training/sdk/",
+  "/training/sdk/tito-native/",
+  "/training/sdk/tito/_native*.so",
+  "/training/sdk/tito/_native*.pyd",
+]
 
 [tool.hatch.build.targets.sdist]
 # Basically everything except hidden files/directories (such as .github, .devcontainers, .python-version, etc)
@@ -149,9 +157,7 @@ include = [
   "/*.md",
   "/mypy.ini",
   "/noxfile.py",
-  "/native/tito/Cargo.toml",
-  "/native/tito/Cargo.lock",
-  "/native/tito/src/",
+  "/training/",
   "/scripts/build_native_wheel.py",
   "/scripts/build_tito_extension.sh",
   "bin/*",
@@ -159,6 +165,12 @@ include = [
   "src/*",
   "tests/*",
   "tests_training/*",
+]
+exclude = [
+  "/src/fireworks/training/sdk/",
+  "/training/sdk/tito-native/target/",
+  "/training/sdk/tito/_native*.so",
+  "/training/sdk/tito/_native*.pyd",
 ]
 
 [tool.hatch.metadata.hooks.fancy-pypi-readme]
@@ -180,6 +192,7 @@ omit = [
   "*/fireworks/resources/*",
   "*/fireworks/types/*",
   "*/fireworks/training/*",
+  "*/training/sdk/*",
 ]
 
 [tool.pytest.ini_options]
@@ -211,7 +224,7 @@ exclude = [
     ".nox",
     ".git",
     "examples/**/.venv",
-    "src/fireworks/training/sdk/**",
+    "training/sdk/**",
     "tests_training/**",
 ]
 
@@ -231,7 +244,7 @@ show_error_codes = true
 #
 # We also exclude our `tests` as mypy doesn't always infer
 # types correctly and Pyright will still catch any type errors.
-exclude = ['src/fireworks/_files.py', 'src/fireworks/training/sdk/.*', '_dev/.*.py', 'tests/.*', 'tests_training/.*', 'examples/.*']
+exclude = ['src/fireworks/_files.py', 'training/sdk/.*', '_dev/.*.py', 'tests/.*', 'tests_training/.*', 'examples/.*']
 
 strict_equality = true
 implicit_reexport = true
@@ -331,4 +344,4 @@ known-first-party = ["fireworks", "tests"]
 "tests/**.py" = ["T201", "T203"]
 "tests_training/**.py" = ["T201", "T203", "ARG001", "ARG002"]
 "examples/**.py" = ["T201", "T203"]
-"src/fireworks/training/sdk/**.py" = ["T201", "T203", "ARG001", "ARG002"]
+"training/sdk/**.py" = ["T201", "T203", "ARG001", "ARG002"]

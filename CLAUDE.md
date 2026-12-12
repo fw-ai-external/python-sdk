@@ -6,9 +6,9 @@ The training SDK is Fireworks-owned and has no external Tinker dependency.
 Preserve supported client/type/future interfaces and JSON v1/v2 contracts.
 Unsupported inherited operations must fail before sending a request.
 
-When working on the tinker-style training SDK, **only look at code in `src/fireworks/training/`**. Do not reference or modify training-related code outside of this directory.
+The Training SDK source lives in `training/sdk/`. Its TITO Rust crate sits next to the Python TITO package in `training/sdk/tito-native/`. Start there for training changes.
 
-This SDK repo contains auto-generated code from Stainless outside of `src/fireworks/training/`. The training SDK is developed independently and lives entirely within that directory.
+The Stainless-generated API SDK lives in `src/fireworks/`. Both SDKs ship in `fireworks-ai`. The `src/fireworks/training/` package entry point and wheel mapping preserve the `fireworks.training.sdk` import path.
 
 ## Skill lives in the cookbook
 

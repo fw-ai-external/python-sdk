@@ -33,7 +33,7 @@ def main() -> int:
     args = parser.parse_args()
     sdk = Path(__file__).resolve().parents[1]
     source = sdk.parent / "cookbook/training/renderer/kimi_k2_5_tool_declaration_ts.py"
-    destination = sdk / "src/fireworks/training/sdk/_kimi_k2_tools.py"
+    destination = sdk / "training/sdk/_kimi_k2_tools.py"
     expected = generate(source.read_text(encoding="utf-8"))
     if args.check:
         return int(destination.read_text(encoding="utf-8") != expected)

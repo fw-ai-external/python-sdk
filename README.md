@@ -29,7 +29,7 @@ python -m pip install --upgrade 'fireworks-ai[training]>=1.2.11,<2'
 > Training is available in stable releases; `--pre` is not required.
 
 Training calls require a training-scoped Fireworks API key.
-See the [training setup and verification](src/fireworks/training/README.md#install)
+See the [training setup and verification](training/README.md#install)
 or the [Training Cookbook](https://github.com/fw-ai-external/cookbook/blob/main/training/README.md#getting-started)
 for runnable recipes.
 
@@ -59,9 +59,9 @@ Use the SDK that produced a saved linear v1 artifact to read it, or recapture
 the rollout to produce a tree artifact for current training runs.
 
 > **Note:** Training SDK sources live in
-> [`src/fireworks/training/`](src/fireworks/training/) and
-> [`native/tito/`](native/tito/). See
-> [`src/fireworks/training/README.md`](src/fireworks/training/README.md) for
+> [`training/`](training/) and
+> [`training/sdk/tito-native/`](training/sdk/tito-native/). See
+> [`training/README.md`](training/README.md) for
 > training-specific documentation.
 
 ## Usage

@@ -13,13 +13,13 @@ Newer protoc releases emit gencode that refuses protobuf 4.25. From
 ``public-repos/python-sdk``::
 
     pip install grpcio-tools==1.62.3 ruff==0.14.13
-    cd src/fireworks/training/sdk/_wire
+    cd training/sdk/_wire
     python -m grpc_tools.protoc -I. --python_out=. --pyi_out=. training_v2.proto
     # Keep the schema out of the process-wide pool, as _core/proto does, so a
     # caller's own copy of this package cannot collide with the SDK's.
     sed -i 's/_descriptor_pool\.Default()\.AddSerializedFile/_descriptor_pool.DescriptorPool().AddSerializedFile/' \
         training_v2_pb2.py
     cd -
-    ruff check --fix src/fireworks/training/sdk/_wire/training_v2_pb2.py*
-    ruff format src/fireworks/training/sdk/_wire/training_v2_pb2.py*
+    ruff check --fix training/sdk/_wire/training_v2_pb2.py*
+    ruff format training/sdk/_wire/training_v2_pb2.py*
 """
