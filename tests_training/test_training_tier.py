@@ -16,14 +16,22 @@ from fireworks.training.sdk._wire import transport as wire_transport, training_v
 from fireworks.training.sdk.types import ClientConfigResponse
 from fireworks.training.sdk.client import (
     TRAINING_TIER_ENV,
+    FREE_TIER_RUN_NOTICE,
     TRAINING_TIER_HEADER,
     TrainingTier,
     FiretitanServiceClient,
 )
-from fireworks.training.sdk.errors import TrainingAPIError, is_free_tier_reason
+from fireworks.training.sdk.errors import (
+    FREE_TIER_RATE_LIMIT_NOTICE,
+    TrainingAPIError,
+    is_free_tier_reason,
+    _FreeTierRateLimitNotice,
+)
 from fireworks.training.sdk._core._client import AsyncTrainingHTTPClient
 from fireworks.training.sdk._core._exceptions import RateLimitError
 from fireworks.training.sdk._core.lib.retry_handler import RetryHandler
+from fireworks.training.sdk._core.lib.api_future_impl import QueueState
+from fireworks.training.sdk._core.lib.queue_state_logger import QueueStateLogger
 from fireworks.training.sdk._core.lib.internal_client_holder import InternalClientHolder
 
 _MODEL = "accounts/fireworks/models/glm-5p3-flash"
@@ -140,3 +148,69 @@ def test_free_tier_reason_classification() -> None:
     refusals = ("FREE_TIER_CONCURRENCY_LIMIT", "FREE_TIER_MODEL_NOT_ELIGIBLE", "FREE_TIER_NOT_ELIGIBLE", "FREE_TIER_NOT_AVAILABLE", "FREE_TIER_SOMETHING_NEW", "TRAINING_TIER_INVALID", "PAYMENT_METHOD_REQUIRED")
     assert all(map(is_free_tier_reason, refusals))
     assert not any(map(is_free_tier_reason, ("FREE_TIER_RATE_LIMITED", None, "", "RESOURCE_EXHAUSTED")))
+
+
+def test_free_run_logs_one_notice_and_marks_queue_logger(monkeypatch, caplog, training_transport):
+    service_client, _ = training_transport
+    monkeypatch.delenv(TRAINING_TIER_ENV, raising=False)
+    with caplog.at_level(logging.INFO, logger="fireworks.training.sdk.client"), closing(service_client()) as svc:
+        free = svc.create_lora_training_client(_MODEL, training_tier="free")
+        paid = svc.create_lora_training_client(_MODEL, training_tier="paid")
+    notices = [r for r in caplog.records if r.getMessage() == FREE_TIER_RUN_NOTICE]
+    assert len(notices) == 1 and notices[0].levelno == logging.WARNING
+    assert free._queue_state_logger.free_tier and not paid._queue_state_logger.free_tier
+
+
+@pytest.mark.parametrize(("free_tier", "expected"), [(False, "training service is short on capacity"), (True, "free tier run is waiting behind paid work")])
+def test_capacity_pause_reason_names_the_tier(caplog, free_tier: bool, expected: str) -> None:
+    with caplog.at_level(logging.WARNING, logger="fireworks.training.sdk._core.lib.queue_state_logger"):
+        QueueStateLogger("model-1", "Training", free_tier=free_tier).on_queue_state_change(QueueState.PAUSED_CAPACITY, None)
+    assert expected in caplog.text and "Tinker" not in caplog.text
+
+
+_RATE_LIMITED_HEADER = {"Fireworks-Rejection-Reason": "FREE_TIER_RATE_LIMITED"}
+_RATE_LIMITED_BODY = {"error": {"code": 8, "message": "slow down", "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "FREE_TIER_RATE_LIMITED"}]}}
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "warns"),
+    [(_RATE_LIMITED_HEADER, {"error": {"message": "slow down"}}, True), ({}, _RATE_LIMITED_BODY, True), ({}, {"error": {"message": "slow down"}}, False)],
+)
+def test_free_tier_rate_limit_warns_once_per_service(caplog, headers, body, warns: bool) -> None:
+    calls = []
+
+    def receive(req: httpx.Request) -> httpx.Response:
+        calls.append(req)
+        return httpx.Response(429, json=body, headers=headers)
+
+    notice = _FreeTierRateLimitNotice()
+
+    async def run() -> None:
+        # Two pooled clients of one service share the notice.
+        clients = [
+            AsyncTrainingHTTPClient(api_key="fw-test", base_url=_SERVERLESS, http_client=httpx.AsyncClient(transport=httpx.MockTransport(receive)), _client_config=ClientConfigResponse(use_pyqwest_transport=False), max_retries=2, _free_tier_rate_limit_notice=notice)
+            for _ in range(2)
+        ]
+        try:
+            with patch.object(AsyncTrainingHTTPClient, "_calculate_retry_timeout", return_value=0):
+                for client in clients:
+                    with pytest.raises(RateLimitError):
+                        await client.post("/api/v1/forward_backward", cast_to=dict[str, object])
+        finally:
+            for client in clients:
+                await client.close()
+
+    with caplog.at_level(logging.WARNING, logger="fireworks.training.sdk.errors"):
+        asyncio.run(run())
+    assert len(calls) == 6
+    assert [r.getMessage() for r in caplog.records].count(FREE_TIER_RATE_LIMIT_NOTICE) == (1 if warns else 0)
+
+
+def test_holder_pools_share_one_rate_limit_notice() -> None:
+    holder = InternalClientHolder.__new__(InternalClientHolder)
+    holder._constructor_kwargs = {"api_key": "fw-test"}
+    holder._free_tier_rate_limit_notice = notice = _FreeTierRateLimitNotice()
+    holder.get_loop = lambda: None
+    pools = [holder._create_client_connection_pool(1, auth=object()) for _ in range(2)]
+    assert all(pool._constructor_kwargs["_free_tier_rate_limit_notice"] is notice for pool in pools)
+    assert "_free_tier_rate_limit_notice" not in holder._constructor_kwargs

@@ -31,16 +31,20 @@ class AsyncServiceResource(AsyncAPIResource):
         extra_query: Query | None = None,
         extra_body: Body | None = None,
         timeout: float | httpx.Timeout | None | NotGiven = NOT_GIVEN,
+        max_retries: int | NotGiven = NOT_GIVEN,
     ) -> GetServerCapabilitiesResponse:
         """Retrieves information about supported models and server capabilities"""
+        options = make_request_options(
+            extra_headers=extra_headers,
+            extra_query=extra_query,
+            extra_body=extra_body,
+            timeout=timeout,
+        )
+        if max_retries is not NOT_GIVEN:
+            options["max_retries"] = max_retries
         return await self._get(
             "/api/v1/get_server_capabilities",
-            options=make_request_options(
-                extra_headers=extra_headers,
-                extra_query=extra_query,
-                extra_body=extra_body,
-                timeout=timeout,
-            ),
+            options=options,
             cast_to=GetServerCapabilitiesResponse,
         )
 
@@ -100,17 +104,21 @@ class AsyncServiceResource(AsyncAPIResource):
         extra_query: Query | None = None,
         extra_body: Body | None = None,
         timeout: float | httpx.Timeout | None | NotGiven = NOT_GIVEN,
+        max_retries: int | NotGiven = NOT_GIVEN,
     ) -> ClientConfigResponse:
         """Fetch server-side feature flags for this client."""
+        options = make_request_options(
+            extra_headers=extra_headers,
+            extra_query=extra_query,
+            extra_body=extra_body,
+            timeout=timeout,
+        )
+        if max_retries is not NOT_GIVEN:
+            options["max_retries"] = max_retries
         return await self._post(
             "/api/v1/client/config",
             body=model_dump(request, exclude_unset=False, exclude_none=True, mode="json"),
-            options=make_request_options(
-                extra_headers=extra_headers,
-                extra_query=extra_query,
-                extra_body=extra_body,
-                timeout=timeout,
-            ),
+            options=options,
             cast_to=ClientConfigResponse,
         )
 

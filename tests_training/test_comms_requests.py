@@ -11,6 +11,7 @@ from fireworks.training.sdk import types
 from fireworks.training.sdk._comms import get_comms
 from fireworks.training.sdk.client import FiretitanServiceClient, FiretitanTrainingClient
 from fireworks.training.sdk._core._client import AsyncTrainingHTTPClient
+from fireworks.training.sdk._core._exceptions import APIStatusError
 from fireworks.training.sdk._core._base_client import AsyncHttpxClientWrapper
 from fireworks.training.sdk.types.client_config_response import ClientConfigResponse
 
@@ -95,7 +96,12 @@ async def test_sdk_marks_only_comms_training_requests(operation, comms, monkeypa
         return httpx.Response(200, json={"request_id": "future"})
 
     async def execute(send, *args):
-        return await send(*args)
+        # Retry once at the outer holder layer; inner HTTP retries are disabled
+        # so each outer attempt sends a single request.
+        try:
+            return await send(*args)
+        except APIStatusError:
+            return await send(*args)
 
     async with AsyncTrainingHTTPClient(
         api_key="tml-test",
@@ -113,13 +119,13 @@ async def test_sdk_marks_only_comms_training_requests(operation, comms, monkeypa
             loss_fn_inputs={"weights": types.TensorData(data=[0.25, -0.0], dtype="float32", shape=[2])},
         )
         if operation == "forward":
-            await client._send_single_forward_request(0, [datum], "cross_entropy", None)
+            await execute(client._send_single_forward_request, 0, [datum], "cross_entropy", None)
         elif operation == "backward":
-            await client._send_single_forward_backward_request(0, [datum], "cross_entropy", None)
+            await execute(client._send_single_forward_backward_request, 0, [datum], "cross_entropy", None)
         elif operation == "embedding_forward":
-            await client._send_single_forward_embedding_request(0, [datum], "last", "embedding")
+            await execute(client._send_single_forward_embedding_request, 0, [datum], "last", "embedding")
         elif operation == "embedding_backward":
-            await client._send_single_forward_backward_embedding_request(0, [datum], "last", "embedding")
+            await execute(client._send_single_forward_backward_embedding_request, 0, [datum], "last", "embedding")
         else:
             await client.forward_backward_contrastive_async([datum, datum], num_queries=1, temperature=0.05)
 

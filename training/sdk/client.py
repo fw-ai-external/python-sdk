@@ -134,6 +134,10 @@ TRAINING_RELEASE_CHANNEL_ENV = "FIREWORKS_TRAINING_RELEASE_CHANNEL"
 TRAINING_RELEASE_CHANNEL_HEADER = "Fireworks-Release-Channel"
 TRAINING_TIER_ENV = "FIREWORKS_TRAINING_TIER"
 TRAINING_TIER_HEADER = "Fireworks-Training-Tier"
+FREE_TIER_RUN_NOTICE = (
+    "Free tier run: lower rate limits and slower than paid; it can wait behind paid work. "
+    "Use training_tier='paid' for a faster run."
+)
 FIRETITAN_TINKER_CLIENT_CONFIG: dict[str, bool] = {
     "parallel_fwdbwd_chunks": True,
     "proto_write_fwdbwd": False,
@@ -2106,7 +2110,7 @@ class FiretitanTrainingClient(TrainingClient):
             )
             with comms_context(self.comms), self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
                 kwargs = {"extra_body": self._comms_request_body()} if self.comms == "v2" else {}
-                return await client.training.forward(request=request, **kwargs)
+                return await client.training.forward(request=request, max_retries=0, **kwargs)
 
         return await self._submit_on_wire(
             v1,
@@ -2114,6 +2118,7 @@ class FiretitanTrainingClient(TrainingClient):
             lambda: wire_codec.encode_training_request(
                 seq_id=request_id + 1, data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config
             ),
+            max_retries=0,
         )
 
     def _check_wire_inputs(
@@ -2193,7 +2198,7 @@ class FiretitanTrainingClient(TrainingClient):
             )
             with comms_context(self.comms), self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
                 kwargs = {"extra_body": self._comms_request_body()} if self.comms == "v2" else {}
-                return await client.training.forward_backward(request=request, **kwargs)
+                return await client.training.forward_backward(request=request, max_retries=0, **kwargs)
 
         return await self._submit_on_wire(
             v1,
@@ -2201,6 +2206,7 @@ class FiretitanTrainingClient(TrainingClient):
             lambda: wire_codec.encode_training_request(
                 seq_id=request_id + 1, data=data, loss_fn=loss_fn, loss_fn_config=loss_fn_config
             ),
+            max_retries=0,
         )
 
     @_admit_call
@@ -2269,6 +2275,7 @@ class FiretitanTrainingClient(TrainingClient):
                         return await client.training.optim_step(
                             request=request,
                             extra_body=extra_body,
+                            max_retries=0,
                         )
 
                 return await self._submit_on_wire(
@@ -2279,6 +2286,7 @@ class FiretitanTrainingClient(TrainingClient):
                         optim_params=adam_params,
                         grad_accumulation_normalization=normalization_value,
                     ),
+                    max_retries=0,
                 )
 
             async with self._take_turn(request_id):
@@ -2384,6 +2392,7 @@ class FiretitanTrainingClient(TrainingClient):
                     return await client.training.forward(
                         request=request,
                         extra_body=extra_body,
+                        max_retries=0,
                     )
 
         return await self._trainer_wire().call_v1_only(v1, _EMBEDDING_OUTPUTS_UNSUPPORTED)
@@ -2416,6 +2425,7 @@ class FiretitanTrainingClient(TrainingClient):
                     return await client.training.forward_backward(
                         request=request,
                         extra_body=extra_body,
+                        max_retries=0,
                     )
 
         return await self._trainer_wire().call_v1_only(v1, _EMBEDDING_OUTPUTS_UNSUPPORTED)
@@ -2865,6 +2875,7 @@ class FiretitanTrainingClient(TrainingClient):
                         return await client.training.forward_backward(
                             request=request,
                             extra_body=extra_body,
+                            max_retries=0,
                         )
 
             return await self._trainer_wire().call_v1_only(v1, _EMBEDDING_OUTPUTS_UNSUPPORTED)
@@ -3014,13 +3025,17 @@ class FiretitanTrainingClient(TrainingClient):
                         async def v1():
                             with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
                                 return await client.post(
-                                    "/api/v1/weight_sync", body=body, cast_to=types.UntypedAPIFuture
+                                    "/api/v1/weight_sync",
+                                    body=body,
+                                    cast_to=types.UntypedAPIFuture,
+                                    options={"max_retries": 0},
                                 )
 
                         return await self._submit_on_wire(
                             v1,
                             "weight_sync",
                             lambda: wire_codec.encode_weight_sync(seq_id=request_id + 1, publication=body),
+                            max_retries=0,
                         )
 
                     try:
@@ -3176,7 +3191,11 @@ class FiretitanTrainingClient(TrainingClient):
         async def _send():
             async def v1():
                 with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await client.weights.save_for_sampler(request=request, extra_body=extra_body)
+                    return await client.weights.save_for_sampler(
+                        request=request,
+                        extra_body=extra_body,
+                        max_retries=0,
+                    )
 
             def encode() -> Any:
                 return wire_codec.encode_save_weights_for_sampler(
@@ -3189,7 +3208,7 @@ class FiretitanTrainingClient(TrainingClient):
                     metadata=metadata,
                 )
 
-            return await self._submit_on_wire(v1, "save_weights_for_sampler", encode)
+            return await self._submit_on_wire(v1, "save_weights_for_sampler", encode, max_retries=0)
 
         async with self._take_turn(request_id) if take_turn else nullcontext():
             future = await self.holder.execute_with_retries(_send)
@@ -3531,12 +3550,14 @@ class FiretitanTrainingClient(TrainingClient):
                             "/api/v1/load_adapter",
                             body=body,
                             cast_to=types.UntypedAPIFuture,
+                            options={"max_retries": 0},
                         )
 
                 return await self._submit_on_wire(
                     v1,
                     "load_adapter",
                     lambda: wire_codec.encode_load_adapter(seq_id=request_id + 1, adapter_path=adapter_path),
+                    max_retries=0,
                 )
 
             async with self._take_turn(request_id):
@@ -4704,7 +4725,9 @@ class FiretitanServiceClient(ServiceClient):
                 future,
                 request_start_time=start,
                 request_type="CreateModel",
-                queue_state_observer=QueueStateLogger(base_model, "Model creation"),
+                queue_state_observer=QueueStateLogger(
+                    base_model, "Model creation", free_tier=run_tier is TrainingTier.FREE
+                ),
             ).result_async()
 
         response = self.holder.run_coroutine_threadsafe(_create()).result()
@@ -4716,6 +4739,8 @@ class FiretitanServiceClient(ServiceClient):
             lora_rank,
             run_tier.value if run_tier else "server default",
         )
+        if run_tier is TrainingTier.FREE:
+            logger.warning(FREE_TIER_RUN_NOTICE)
 
         training_client = FiretitanTrainingClient(
             holder=self.holder,
@@ -4738,6 +4763,7 @@ class FiretitanServiceClient(ServiceClient):
             rdma_weight_sync_enabled=response.rdma_weight_sync_enabled,
         )
         training_client._wire_state = wire_state
+        training_client._queue_state_logger.free_tier = run_tier is TrainingTier.FREE
         self._training_clients.append(training_client)
         return training_client
 

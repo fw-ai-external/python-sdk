@@ -10,6 +10,7 @@ import httpx
 from fireworks.training.sdk._core import _exceptions
 from fireworks.training.sdk.errors import (
     _free_tier_error,
+    _FreeTierRateLimitNotice,
     _is_serverless_gateway_url,
     _attach_training_error_source,
     _serverless_gateway_source_error,
@@ -69,19 +70,25 @@ def resolve_training_base_url(base_url: str | httpx.URL | None) -> str | httpx.U
     return base_url or "https://api.fireworks.ai/training/v1/serverless"
 
 
-def _is_free_tier_refusal(response: httpx.Response) -> bool:
-    """Whether a serverless gateway error response is a training-tier refusal."""
+def _serverless_error_body(response: httpx.Response) -> Any:
+    """JSON-shaped error body of a serverless gateway response, or None."""
     # lazy: the v2 wire module imports this client module for typing.
     from fireworks.training.sdk._wire.transport import decode_error_response
 
     try:
         if not _is_serverless_gateway_url(response.request.url):
-            return False
+            return None
         decoded = decode_error_response(response)
-        body = decoded[1] if decoded is not None else response.json()
-        return _free_tier_error(body, status_code=response.status_code) is not None
+        return decoded[1] if decoded is not None else response.json()
     except Exception:
-        return False
+        return None
+
+
+def _is_free_tier_refusal(response: httpx.Response, body: Any = None) -> bool:
+    """Whether a serverless gateway error response is a training-tier refusal."""
+    if body is None:
+        body = _serverless_error_body(response)
+    return body is not None and _free_tier_error(body, status_code=response.status_code) is not None
 
 
 class AsyncTrainingHTTPClient(AsyncAPIClient):
@@ -112,6 +119,9 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
         # Internal: server-resolved feature flags. Set by InternalClientHolder
         # after the one-off /client/config fetch.
         _client_config: ClientConfigResponse = _DEFAULT_CLIENT_CONFIG,
+        # Internal: shared by every client of one service so the free-tier
+        # rate-limit notice is logged once per service, not once per connection.
+        _free_tier_rate_limit_notice: _FreeTierRateLimitNotice | None = None,
     ) -> None:
         """Construct an async Fireworks training HTTP client.
 
@@ -145,6 +155,7 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
         )
 
         self._client_config = _client_config
+        self._free_tier_rate_limit_notice = _free_tier_rate_limit_notice or _FreeTierRateLimitNotice()
 
         self._idempotency_header = "X-Idempotency-Key"
 
@@ -286,7 +297,13 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
 
     @override
     def _should_retry(self, response: httpx.Response) -> bool:
-        return not _is_free_tier_refusal(response) and super()._should_retry(response)
+        body = _serverless_error_body(response) if response.status_code >= 400 else None
+        if _is_free_tier_refusal(response, body):
+            return False
+        retry = super()._should_retry(response)
+        if retry:
+            self._free_tier_rate_limit_notice.observe(response, body if body is not None else {})
+        return retry
 
     @override
     def _make_status_error(self, err_msg: str, *, body: object, response: httpx.Response) -> APIStatusError:
@@ -294,12 +311,18 @@ class AsyncTrainingHTTPClient(AsyncAPIClient):
         free_tier_error = None
         try:
             if _is_serverless_gateway_url(response.request.url):
-                candidate = body if isinstance(body, Mapping) else response.json()
-                source = _serverless_gateway_source_error(candidate)
-                _attach_training_error_source(exc, source)
-                free_tier_error = _free_tier_error(candidate, status_code=response.status_code)
-                if free_tier_error is not None:
-                    _attach_training_error_source(free_tier_error, source)
+                try:
+                    candidate: Any = body if isinstance(body, Mapping) else response.json()
+                except Exception:
+                    candidate = None
+                if candidate is not None:
+                    source = _serverless_gateway_source_error(candidate)
+                    _attach_training_error_source(exc, source)
+                    free_tier_error = _free_tier_error(candidate, status_code=response.status_code)
+                    if free_tier_error is not None:
+                        _attach_training_error_source(free_tier_error, source)
+                if free_tier_error is None:
+                    self._free_tier_rate_limit_notice.observe(response, candidate if candidate is not None else {})
         except Exception:
             pass
         if free_tier_error is not None:

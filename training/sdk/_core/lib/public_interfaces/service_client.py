@@ -86,12 +86,16 @@ class ServiceClient(TelemetryProvider):
             async def _send_request():
                 async def v1():
                     with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                        return await client.service.get_server_capabilities()
+                        return await client.service.get_server_capabilities(max_retries=0)
 
                 async def v2():
                     with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
                         response, _ = await wire.call(
-                            client, "get_server_capabilities", None, wire_pb.ServerCapabilities
+                            client,
+                            "get_server_capabilities",
+                            None,
+                            wire_pb.ServerCapabilities,
+                            max_retries=0,
                         )
                     return wire_codec.decode_server_capabilities(response)
 
@@ -431,6 +435,9 @@ class ServiceClient(TelemetryProvider):
         retry_config: RetryConfig | None = None,
     ) -> SamplingClient:
         """Create a SamplingClient for text generation.
+
+        Sampling sessions created from saved weights use a default HTTP read
+        timeout of 150 seconds to allow for checkpoint availability or restore.
 
         Args:
         - `model_path`: Path to saved model weights (e.g., "tinker://run-id/weights/checkpoint-001")

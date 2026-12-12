@@ -246,14 +246,19 @@ def load_k2_tokenizer(
         if revision is not None and revision not in revisions:
             raise ValueError("K2 tokenizer revision is not a reviewed data revision")
         # lazy: local tokenizer readers do not need optional Hub downloads.
-        from huggingface_hub import snapshot_download
+        import huggingface_hub
 
+        # Offline (a baked image), resolve the pinned snapshot from the cache: with a commit
+        # revision, snapshot_download otherwise lists the repo tree, which offline mode refuses.
+        # The SHA-256 check below verifies the cached files either way.
+        offline = getattr(huggingface_hub.constants, "is_offline_mode", None)
+        offline = offline() if callable(offline) else huggingface_hub.constants.HF_HUB_OFFLINE
         root = Path(
-            snapshot_download(
+            huggingface_hub.snapshot_download(
                 repo_id=source,
                 revision=revision or reviewed.revision,
                 allow_patterns=list(reviewed.source_sha256),
-                local_files_only=local_files_only,
+                local_files_only=local_files_only or bool(offline),
             )
         )
     config_path = root / "tokenizer_config.json"

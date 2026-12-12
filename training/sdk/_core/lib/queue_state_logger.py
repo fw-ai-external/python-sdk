@@ -16,11 +16,14 @@ class QueueStateLogger(QueueStateObserver):
     Args:
         identifier: A string identifying what is being queued (e.g., model name or model ID)
         message_prefix: Prefix for the log message (e.g., "Model creation" or "Training")
+        free_tier: Whether the run is on the free tier, which waits behind paid work
+            when capacity is short.
     """
 
-    def __init__(self, identifier: str, message_prefix: str = "Operation"):
+    def __init__(self, identifier: str, message_prefix: str = "Operation", *, free_tier: bool = False):
         self._identifier = identifier
         self._message_prefix = message_prefix
+        self.free_tier = free_tier
         self._last_queue_state_logged: float = 0
 
     def on_queue_state_change(self, queue_state: QueueState, queue_state_reason: str | None) -> None:
@@ -35,7 +38,11 @@ class QueueStateLogger(QueueStateObserver):
             if queue_state == QueueState.PAUSED_RATE_LIMIT:
                 queue_state_reason = "concurrent training clients rate limit hit"
             elif queue_state == QueueState.PAUSED_CAPACITY:
-                queue_state_reason = "Tinker backend is running short on capacity, please wait"
+                queue_state_reason = (
+                    "free tier run is waiting behind paid work; it resumes when capacity frees up"
+                    if self.free_tier
+                    else "training service is short on capacity; the run resumes when capacity frees up"
+                )
             else:
                 queue_state_reason = "unknown"
 

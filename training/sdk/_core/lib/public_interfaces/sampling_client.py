@@ -482,7 +482,7 @@ class SamplingClient(TelemetryProvider, QueueStateObserver):
             if queue_state == QueueState.PAUSED_RATE_LIMIT:
                 queue_state_reason = "concurrent sampler weights limit hit"
             elif queue_state == QueueState.PAUSED_CAPACITY:
-                queue_state_reason = "Tinker backend is running short on capacity, please wait"
+                queue_state_reason = "training service is short on capacity; sampling resumes when capacity frees up"
             else:
                 queue_state_reason = "unknown"
         self._last_queue_state_logged = time.time()

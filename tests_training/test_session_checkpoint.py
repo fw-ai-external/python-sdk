@@ -18,10 +18,7 @@ from __future__ import annotations
 
 import pytest
 
-try:
-    from fireworks.training.sdk.fireworks_client import FireworksClient
-except ImportError as exc:  # the SDK package __init__ pulls in tinker (absent in this CI env)
-    pytest.skip(f"fireworks.training.sdk requires tinker: {exc}", allow_module_level=True)
+from fireworks.training.sdk.fireworks_client import FireworksClient
 
 
 class _FakeResp:

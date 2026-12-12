@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import uuid
 import asyncio
+import logging
 
 import httpx
 import pytest
@@ -886,3 +887,26 @@ class TestServerMetricsNormalization:
         )
         assert metrics.cached_prompt_tokens == 0
         assert metrics.prefill_queue_duration == 0.0
+
+
+def test_free_tier_rate_limit_warns_once_per_sampler(no_sleep, caplog):
+    from fireworks.training.sdk.errors import FREE_TIER_RATE_LIMIT_NOTICE
+
+    sampler = _make_sampler(backend_managed_concurrency=True)
+    bound = sampler._copy_for_r3_binding(backend_managed_concurrency=True)
+    limited = {"Fireworks-Rejection-Reason": "FREE_TIER_RATE_LIMITED"}
+    try:
+        with caplog.at_level(logging.WARNING, logger="fireworks.training.sdk.errors"):
+            for client in (sampler, bound):
+                _install_stream(client, [_http_error(429, limited), _http_error(429, limited), _SUCCESS])
+                asyncio.run(client.sample_with_prompt_tokens_result([1, 2, 3]))
+            plain = _make_sampler(backend_managed_concurrency=True)
+            try:
+                _install_stream(plain, [_http_error(429), _SUCCESS])
+                asyncio.run(plain.sample_with_prompt_tokens_result([1, 2, 3]))
+            finally:
+                plain.close()
+        assert [r.getMessage() for r in caplog.records].count(FREE_TIER_RATE_LIMIT_NOTICE) == 1
+    finally:
+        bound.close()
+        sampler.close()
