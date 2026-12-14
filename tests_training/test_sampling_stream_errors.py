@@ -18,7 +18,6 @@ from tests_training.test_tito import FakeSampler, FakeRenderer, _engine, _first_
 from fireworks.training.sdk._sse import _SSEDecoder, _SSEProtocolError, _SSETruncationError
 from fireworks.training.sdk.tito import TITOChatRequest
 from fireworks.training.sdk.sampling import ServerMetrics, DeploymentSampler, SamplingRequestError
-from fireworks.training.sdk.concurrency import AdaptiveConcurrencyController
 from fireworks.training.sdk.tito._engine import _TrajectoryCore
 from fireworks.training.sdk.tito._failure_trace import _FailureTraceRecorder
 from fireworks.training.sdk.sampling_observability import extract_request_id
@@ -494,8 +493,6 @@ async def test_cancellation_during_response_read_is_not_retried(monkeypatch: Any
     sampler = DeploymentSampler(inference_url="http://synthetic.invalid", model="synthetic", api_key="unused")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         monkeypatch.setattr(sampler, "_get_async_client", lambda: client)
-        releases: list[Any] = []
-        monkeypatch.setattr(sampler, "_release_concurrency", lambda *args: releases.append(args))
         task = asyncio.create_task(sampler.sample_with_prompt_tokens_result([1]))
         await entered.wait()
         task.cancel()
@@ -503,17 +500,15 @@ async def test_cancellation_during_response_read_is_not_retried(monkeypatch: Any
             await task
         assert len(failure.value.server_attempts) == 1
         assert failure.value.server_attempts[0].outcome == "cancelled"
-        assert len(releases) == 1
     sampler.close()
 
 
 @pytest.mark.parametrize("status", [429, 503, None])
-async def test_semantic_stream_status_controls_admission_without_rewriting_wire_status(status: int | None) -> None:
-    controller = AdaptiveConcurrencyController(initial_window=8, min_window=1, adjustment_interval=1)
+async def test_semantic_stream_status_does_not_rewrite_wire_status(status: int | None) -> None:
     error = _event({"error": {"status_code": None, "status": status}})
     async with _upstream([_completion() + error + _DONE]) as (url, calls):
         sampler = DeploymentSampler(
-            inference_url=url, model="synthetic", api_key="unused", concurrency_controller=controller
+            inference_url=url, model="synthetic", api_key="unused"
         )
         sampler._RETRY_MAX_ATTEMPTS = 1
         try:
@@ -523,7 +518,6 @@ async def test_semantic_stream_status_controls_admission_without_rewriting_wire_
             assert failure.value.wire_status == 200
             assert failure.value.server_attempts[0].status_code == 200
             assert sampler.drain_metrics()[0].http_status_code == 200
-            assert controller.window_size < 8 if status is not None else controller.window_size == 8
             assert len(calls) == 1
         finally:
             sampler.close()

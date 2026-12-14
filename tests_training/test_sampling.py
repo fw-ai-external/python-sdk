@@ -21,7 +21,6 @@ from fireworks.training.sdk.sampling import (
     SamplingRequestError,
     DeploymentSamplerTimeoutError,
 )
-from fireworks.training.sdk.concurrency import AdaptiveConcurrencyController
 
 # NOTE: conftest.py's autouse fixture disables errors.py layer-1 backoff
 # (_backoff_delay -> None) for every module except test_errors. The sampler's
@@ -38,50 +37,28 @@ def _make_sampler(**kwargs):
     return DeploymentSampler(**defaults)
 
 
-def test_backend_managed_concurrency_survives_binding_copy():
-    sampler = _make_sampler(backend_managed_concurrency=True)
-    bound = sampler._copy_for_r3_binding()
-    try:
-        assert sampler.concurrency_controller is None
-        assert bound.concurrency_controller is None
-    finally:
-        bound.close()
-        sampler.close()
-
-
-def test_backend_managed_concurrency_rejects_client_limit():
-    with pytest.raises(ValueError, match="cannot be combined"):
-        _make_sampler(backend_managed_concurrency=True, concurrency_controller=object())
-
-
-def test_default_sampler_keeps_adaptive_concurrency():
+def test_all_submitted_requests_reach_transport_concurrently():
     sampler = _make_sampler()
-    try:
-        assert isinstance(sampler.concurrency_controller, AdaptiveConcurrencyController)
-    finally:
-        sampler.close()
-
-
-def test_backend_managed_requests_reach_transport_concurrently():
-    sampler = _make_sampler(backend_managed_concurrency=True)
-    both_started = asyncio.Event()
+    # More simultaneous requests than the former default window of eight.
+    count = 32
+    all_started = asyncio.Event()
     release = asyncio.Event()
     started = 0
 
     async def stream(*_args, **_kwargs):
         nonlocal started
         started += 1
-        if started == 2:
-            both_started.set()
+        if started == count:
+            all_started.set()
         await release.wait()
         return _SUCCESS
 
     sampler.async_completions_stream = stream
 
     async def run():
-        tasks = [asyncio.create_task(sampler.sample_with_prompt_tokens([1, 2, 3])) for _ in range(2)]
+        tasks = [asyncio.create_task(sampler.sample_with_prompt_tokens([1, 2, 3])) for _ in range(count)]
         try:
-            await asyncio.wait_for(both_started.wait(), timeout=2)
+            await asyncio.wait_for(all_started.wait(), timeout=2)
             release.set()
             await asyncio.gather(*tasks)
         finally:
@@ -122,14 +99,13 @@ _SUCCESS = (
 )
 
 
-def test_backend_managed_overload_retry_succeeds(no_sleep):
-    sampler = _make_sampler(backend_managed_concurrency=True)
+def test_overload_retry_succeeds(no_sleep):
+    sampler = _make_sampler()
     calls = _install_stream(sampler, [_http_error(429), _SUCCESS])
     try:
         result = asyncio.run(sampler.sample_with_prompt_tokens_result([1, 2, 3]))
         assert result.attempts == 2
         assert len(calls) == 2
-        assert sampler.concurrency_controller is None
     finally:
         sampler.close()
 
@@ -252,50 +228,18 @@ async def test_legacy_raw_logprobs_are_kept_separate_with_sampling_constraints(m
         sampler.close()
 
 
-class _CountingController:
-    def __init__(self) -> None:
-        self.acquired = 0
-        self.released = 0
-        self.released_metrics: list[ServerMetrics | None] = []
-        self.exhausted_metrics: list[ServerMetrics | None] = []
-
-    @property
-    def window_size(self) -> int:
-        return 1
-
-    async def acquire(self) -> None:
-        self.acquired += 1
-
-    def release(self, metrics: ServerMetrics | None = None) -> None:
-        self.released += 1
-        self.released_metrics.append(metrics)
-
-    def note_retry_exhausted(self, metrics: ServerMetrics | None) -> None:
-        self.exhausted_metrics.append(metrics)
-
-    def step_completed(self) -> dict[str, float]:
-        return {"window": 1.0}
-
-
 @pytest.mark.parametrize("round_counts", [(8,), (4, 4)])
-def test_attempt_admission_time_is_recorded_for_fixed_and_staged_sampling(
+def test_attempt_start_time_is_recorded_for_fixed_and_staged_sampling(
     monkeypatch: pytest.MonkeyPatch, round_counts: tuple[int, ...]
 ) -> None:
     clock = [10.0]
     monkeypatch.setattr("fireworks.training.sdk.sampling.time.monotonic", lambda: clock[0])
 
-    class Controller(_CountingController):
-        async def acquire(self) -> None:
-            await super().acquire()
-            # Waiting for admission must not become part of this timestamp.
-            clock[0] += 10.0
-
-    controller = Controller()
-    sampler = _make_sampler(concurrency_controller=controller)
-    admitted_times = []
+    sampler = _make_sampler()
+    start_times = []
 
     async def stream(**_kwargs: object) -> tuple[dict, ServerMetrics]:
-        admitted_times.append(clock[0])
+        start_times.append(clock[0])
         clock[0] += 2.0
         return _SUCCESS[0], ServerMetrics(prefill_queue_duration=0.05)
 
@@ -310,35 +254,28 @@ def test_attempt_admission_time_is_recorded_for_fixed_and_staged_sampling(
         asyncio.run(sample())
         metrics = sampler.drain_metrics()
         assert len(metrics) == sum(round_counts)
-        assert [m.client_request_started_at for m in metrics] == admitted_times
-        assert controller.acquired == controller.released == sum(round_counts)
+        assert [m.client_request_started_at for m in metrics] == start_times
     finally:
         sampler.close()
 
 
-def test_retry_feedback_uses_each_attempts_admission_time(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_retry_records_each_attempt_start_time(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = [10.0]
     monkeypatch.setattr("fireworks.training.sdk.sampling.time.monotonic", lambda: clock[0])
 
-    class Controller(_CountingController):
-        async def acquire(self) -> None:
-            await super().acquire()
-            clock[0] += 10.0
-
-    controller = Controller()
-    sampler = _make_sampler(concurrency_controller=controller)
+    sampler = _make_sampler()
     _install_stream(sampler, [_http_error(503), (_SUCCESS[0], ServerMetrics())])
 
     async def backoff(*_args: object, **_kwargs: object) -> float:
+        clock[0] += 1.0
         return 1.0
 
     sampler._backoff_after_transient = backoff
     try:
         asyncio.run(sampler.sample_with_prompt_tokens([1, 2, 3]))
         metrics = sampler.drain_metrics()
-        assert [m.client_request_started_at for m in metrics] == [20.0, 30.0]
+        assert [m.client_request_started_at for m in metrics] == [10.0, 11.0]
         assert [m.http_status_code for m in metrics] == [503, None]
-        assert controller.acquired == controller.released == 2
     finally:
         sampler.close()
 
@@ -364,12 +301,15 @@ def no_jitter(monkeypatch):
 
 
 class TestSamplingRetryLoop:
-    def test_success_after_retry(self, no_sleep, no_jitter):
+    def test_success_after_retry(self, no_sleep, no_jitter, caplog):
         sampler = _make_sampler()
         calls = _install_stream(sampler, [_http_error(429, {"retry-after": "2"}), _SUCCESS])
 
-        results = asyncio.run(sampler.sample_with_prompt_tokens([1, 2, 3]))
+        with caplog.at_level(logging.DEBUG, logger="fireworks.training.sdk.sampling"):
+            results = asyncio.run(sampler.sample_with_prompt_tokens([1, 2, 3]))
 
+        assert not [r for r in caplog.records if r.name == "fireworks.training.sdk.sampling"]
+        assert [m.http_status_code for m in sampler.drain_metrics()] == [429, None]
         assert len(results) == 1
         assert len(calls) == 2  # one retry, then success (no exception)
         # Retry-After (2.0) dominates the jittered base backoff (1.0).
@@ -409,17 +349,16 @@ class TestSamplingRetryLoop:
             for attempt in excinfo.value.server_attempts
         )
 
-    def test_retry_exhaustion_reports_final_released_metrics(self, no_sleep, no_jitter):
-        controller = _CountingController()
-        sampler = _make_sampler(concurrency_controller=controller)
+    def test_retry_exhaustion_records_final_metrics(self, no_sleep, no_jitter):
+        sampler = _make_sampler()
         _install_stream(sampler, [_http_error(503)])
 
         with pytest.raises(SamplingRequestError):
             asyncio.run(sampler.sample_with_prompt_tokens([1, 2, 3]))
 
-        assert len(controller.exhausted_metrics) == 1
-        final_metrics = controller.exhausted_metrics[0]
-        assert final_metrics is controller.released_metrics[-1]
+        records = sampler.drain_metrics()
+        assert len(records) == DeploymentSampler._RETRY_MAX_ATTEMPTS
+        final_metrics = records[-1]
         assert final_metrics is not None
         assert final_metrics.http_status_code == 503
         assert final_metrics.retry_attempt == DeploymentSampler._RETRY_MAX_ATTEMPTS
@@ -560,9 +499,8 @@ class TestSamplingRetryLoop:
         assert len(sent_ids) == 1  # identical across every attempt
         assert excinfo.value.logical_request_id == sent_ids.pop()
 
-    def test_cancelled_stream_releases_concurrency_slot(self):
-        controller = _CountingController()
-        sampler = _make_sampler(concurrency_controller=controller)
+    def test_cancelled_stream_has_no_completed_metrics(self):
+        sampler = _make_sampler()
         stream_started = asyncio.Event()
         never_finishes = asyncio.Event()
 
@@ -581,10 +519,9 @@ class TestSamplingRetryLoop:
                 await task
 
         asyncio.run(_cancel_live_request())
-        assert controller.acquired == 1
-        assert controller.released == 1
+        assert sampler.drain_metrics() == []
 
-    @pytest.mark.parametrize("pauses_after", [0, 2])
+    @pytest.mark.parametrize("pauses_after", [1, 2])
     def test_cancelled_between_attempts_preserves_send_count(self, pauses_after):
         sampler = _make_sampler()
         calls = _install_stream(sampler, [_http_error(503)])
@@ -594,16 +531,11 @@ class TestSamplingRetryLoop:
             blocked.set()
             await asyncio.Future()
 
-        async def acquire():
-            if not pauses_after:
-                await block()
-
-        async def backoff(_label, attempt, current_backoff, **_kwargs):
-            if attempt == pauses_after:
+        async def backoff(current_backoff, **_kwargs):
+            if len(calls) == pauses_after:
                 await block()
             return current_backoff
 
-        sampler._acquire_concurrency = acquire
         sampler._backoff_after_transient = backoff
 
         async def run():
@@ -618,20 +550,17 @@ class TestSamplingRetryLoop:
         asyncio.run(run())
         assert len(calls) == pauses_after
 
-    def test_unclassified_stream_error_releases_concurrency_slot(self):
-        controller = _CountingController()
-        sampler = _make_sampler(concurrency_controller=controller)
+    def test_unclassified_stream_error_records_failure(self):
+        sampler = _make_sampler()
         _install_stream(sampler, [ValueError("contract failure")])
 
         with pytest.raises(ValueError, match="contract failure"):
             asyncio.run(sampler.sample_with_prompt_tokens([1, 2, 3]))
 
-        assert controller.acquired == 1
-        assert controller.released == 1
+        assert [m.error for m in sampler.drain_metrics()] == ["ValueError"]
 
-    def test_retry_releases_each_acquired_slot_once(self, no_sleep, no_jitter):
-        controller = _CountingController()
-        sampler = _make_sampler(concurrency_controller=controller)
+    def test_retry_records_each_attempt_once(self, no_sleep, no_jitter):
+        sampler = _make_sampler()
         _install_stream(
             sampler,
             [
@@ -646,9 +575,9 @@ class TestSamplingRetryLoop:
         results = asyncio.run(sampler.sample_with_prompt_tokens([1, 2, 3]))
 
         assert len(results) == 1
-        assert controller.acquired == 2
-        assert controller.released == 2
-        first_metrics = controller.released_metrics[0]
+        records = sampler.drain_metrics()
+        assert len(records) == 2
+        first_metrics = records[0]
         assert first_metrics is not None
         assert first_metrics.http_status_code == 429
         assert first_metrics.retry_attempt == 1
@@ -892,15 +821,15 @@ class TestServerMetricsNormalization:
 def test_free_tier_rate_limit_warns_once_per_sampler(no_sleep, caplog):
     from fireworks.training.sdk.errors import FREE_TIER_RATE_LIMIT_NOTICE
 
-    sampler = _make_sampler(backend_managed_concurrency=True)
-    bound = sampler._copy_for_r3_binding(backend_managed_concurrency=True)
+    sampler = _make_sampler()
+    bound = sampler._copy_for_r3_binding()
     limited = {"Fireworks-Rejection-Reason": "FREE_TIER_RATE_LIMITED"}
     try:
         with caplog.at_level(logging.WARNING, logger="fireworks.training.sdk.errors"):
             for client in (sampler, bound):
                 _install_stream(client, [_http_error(429, limited), _http_error(429, limited), _SUCCESS])
                 asyncio.run(client.sample_with_prompt_tokens_result([1, 2, 3]))
-            plain = _make_sampler(backend_managed_concurrency=True)
+            plain = _make_sampler()
             try:
                 _install_stream(plain, [_http_error(429), _SUCCESS])
                 asyncio.run(plain.sample_with_prompt_tokens_result([1, 2, 3]))

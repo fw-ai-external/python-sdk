@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
+from fireworks.training.sdk import sampling
 from fireworks.training.sdk._sse import _SSEProtocolError
 from fireworks.training.sdk.sampling import DeploymentSampler
 
@@ -24,6 +25,54 @@ def _delta(tokens: list[int], text: str = "") -> dict[str, Any]:
         "token_ids": tokens,
         "logprobs": {"content": [{"token_id": token, "logprob": -0.5, "sampling_logprob": -0.2} for token in tokens]},
     }
+
+
+@pytest.mark.parametrize("stdlib_only", [False, True])
+async def test_long_prompt_round_trip(monkeypatch: pytest.MonkeyPatch, stdlib_only: bool) -> None:
+    if stdlib_only:
+        monkeypatch.setattr(sampling, "orjson", None)
+        monkeypatch.setattr(sampling, "pydantic_core", None)
+    prompt = list(range(4096))
+    temperature = 0.123456789012345
+    delta = _delta([20], "你好")
+    delta["prompt_token_ids"] = prompt
+    delta["logprobs"]["content"][0]["logprob"] = float("-inf")
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        assert request.headers["content-type"] == "application/json"
+        payload = json.loads(request.content)
+        assert payload["prompt"] == prompt
+        assert payload["temperature"] == temperature
+        assert payload["prompt_cache_key"] == "长请求"
+        assert payload["stop"] == ["结束"]
+        return httpx.Response(200, content=_wire([delta], generated=1))
+
+    sampler = DeploymentSampler("https://example.invalid", "model", "unused")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        sampler._get_async_client = lambda: client
+        try:
+            result = await sampler.sample_with_prompt_tokens_result(
+                prompt, temperature=temperature, logprobs=True, prompt_cache_key="长请求", stop=["结束"]
+            )
+            completion = result.completions[0]
+            assert completion.full_tokens == prompt + [20]
+            assert completion.inference_logprobs == [float("-inf")]
+        finally:
+            sampler.close()
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_long_prompt_rejects_nonfinite_options(value: float) -> None:
+    with pytest.raises(ValueError):
+        sampling._encode_completion({"prompt": [1] * 4096, "temperature": value})
+    with pytest.raises(ValueError):
+        sampling._encode_completion({"prompt": [1] * 4096, "extra": {"x": value}})
+
+
+def test_completion_codec_keeps_stdlib_edge_cases() -> None:
+    payload = {"prompt": [1] * 4096, "seed": 2**80}
+    assert sampling._decode_completion_event(sampling._encode_completion(payload).decode()) == payload
+    assert sampling._decode_completion_event(r'"\ud800"') == "\ud800"
 
 
 @pytest.mark.parametrize("echo_last", [None, 0, 2, 3])

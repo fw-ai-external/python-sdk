@@ -99,18 +99,6 @@ _EXPORTS = {
         "fireworks.training.sdk.sampling_observability",
         "DeploymentSamplerTimeoutError",
     ),
-    "SamplingConcurrencyController": (
-        "fireworks.training.sdk.concurrency",
-        "SamplingConcurrencyController",
-    ),
-    "AdaptiveConcurrencyController": (
-        "fireworks.training.sdk.concurrency",
-        "AdaptiveConcurrencyController",
-    ),
-    "FixedConcurrencyController": (
-        "fireworks.training.sdk.concurrency",
-        "FixedConcurrencyController",
-    ),
     # Exact-token multi-turn sidecar.
     "TITOCallRecord": ("fireworks.training.sdk.tito", "TITOCallRecord"),
     "TITOCallResult": ("fireworks.training.sdk.tito", "TITOCallResult"),

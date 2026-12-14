@@ -46,7 +46,6 @@ from fireworks.training.sdk.deployment import (
     normalize_hot_load_transition_type,
     _effective_hot_load_transition_type,
 )
-from fireworks.training.sdk.concurrency import SamplingConcurrencyController
 from fireworks.training.sdk._snapshot_chain import (
     build_incremental_metadata,
 )
@@ -424,7 +423,6 @@ class _TinkerSamplerBackend:
     def get_sampling_client(
         self,
         tokenizer: Any | None = None,
-        concurrency_controller: SamplingConcurrencyController | None = None,
     ) -> FiretitanSamplingClient:
         deploy_wif = extract_workload_identity_auth(self.deploy_mgr)
         sampler = DeploymentSampler(
@@ -434,8 +432,6 @@ class _TinkerSamplerBackend:
             workload_identity=deploy_wif,
             tokenizer=tokenizer,
         )
-        if concurrency_controller is not None:
-            sampler.concurrency_controller = concurrency_controller
         return FiretitanSamplingClient(sampler)
 
 

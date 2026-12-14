@@ -78,24 +78,11 @@ decoded_text = tokenizer.decode(token_ids)
 
 Use the recipe's renderer for chat messages that need a model-specific template.
 
-## Recovering sampling concurrency
+## Sampling concurrency
 
-`DeploymentSampler` uses `AdaptiveConcurrencyController` by default. Its request
-window is separate from a recipe's number of active questions or trajectories.
-Dedicated deployments provide prefill queue duration; serverless deployments
-use HTTP 429/503 and transport failures instead. A large window cannot create
-serving capacity that the deployment does not have.
-
-Dedicated feedback is evaluated after at most `min(adjustment_interval, window_size)`
-accepted fresh queue observations. Status-only responses and missing metrics do
-not advance this interval. Feedback from attempts admitted before the latest window
-reduction is ignored, and healthy feedback clears a previously congested average.
-A transport-driven reduction also clears buffered pre-cut queue feedback, even
-when the window is already at its minimum.
-This allows recovery during a long rollout, without waiting for an optimizer
-step. Persistent fresh congestion still reduces the window. Explicit
-`adjustment_interval=0` retains step-only adjustment; serverless retry behavior
-and the default window bounds are unchanged.
+Limit in-flight trajectories and sandbox use in your rollout loop. If sampling
+slows down or times out, check retries using `sampler.drain_metrics()` and
+[adjust concurrency or the per-request timeout](sdk/README.md#sampling-concurrency).
 
 ## Weight sync transport
 

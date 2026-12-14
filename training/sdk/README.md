@@ -16,39 +16,25 @@ It provides trainer/deployment lifecycle APIs, hotload orchestration, and thin T
 
 ## Sampling concurrency
 
-For dedicated RL rollout deployments, we recommend
-`backend_managed_concurrency=True` on `DeploymentSampler` or
-`FiretitanSamplingClient.create(...)`, letting serving admission control
-inference work. Independent client controllers cannot enforce a deployment-wide
-budget across processes, hosts or sandboxes. Their separate adaptive windows
-also make it harder to keep the engine saturated as trajectories wait on tools
-or finish at different times.
+Limit in-flight trajectories in your rollout loop, especially when each task
+holds a sandbox or requests several completions. Compare successful output
+tokens per second across rollout limits using the same workload. Include wait
+and retry time. If higher concurrency adds retries without improving throughput,
+use the lower limit. Inspect
+`sampler.drain_metrics()` for attempt counts and status codes. The SDK retries
+transient errors without logging each retry. Avoid a second retry loop.
 
-Keep enough bounded rollout work available to fill serving capacity, and use the
-SDK's existing bounded retries with jittered backoff for retryable overload
-responses. Avoid adding another retry loop around every sampling call. Retain
-runner limits for environments, groups and version staleness, and account for
-failed attempts and retry costs.
+For long prompts that succeed at lower concurrency but time out during a
+burst, reduce concurrency first. If individual requests need longer even at
+low concurrency, pass `http_timeout=900` to the sampling call, for example
+`await sampler.sample_with_prompt_tokens(ids, max_tokens=256, http_timeout=900)`.
+The default is 600 seconds per HTTP operation on each attempt. During
+streaming, the read timeout measures the wait for the next chunk. Set a
+separate deadline if you need to cap total time including retries.
+Increasing `http_timeout` does not extend task or service deadlines.
 
-The option disables the local controller, including after binding or process
-transfer. It cannot be combined with `concurrency_controller` or
-`max_concurrency`. The default remains adaptive for backward compatibility;
-callers must explicitly select the recommended mode. This is a local choice,
-not a new mode or concurrency value sent to the inference backend.
-
-Serving applies active-batch, KV-capacity and queued-work/overload limits to
-requests reaching each serving instance. A strict deployment-wide budget across
-replicas requires shared backend admission; this option does not create one.
-Queue deadlines are a separate serving setting and are not changed by this
-option.
-
-The service's `create_sampling_client`, `create_deployment_sampler`, and
-inference sampler factories accept the same option. The public
-`concurrency_controller` setter can deliberately override it later; assigning
-`None` also keeps local control disabled through binding and process transfer.
-On the service factory, explicitly selecting backend-managed mode overrides the
-controller of a supplied sampler in the new bound copy, leaving the source
-sampler unchanged. Handles carrying this mode require a supporting receiver SDK.
+When upgrading, remove the former fixed or adaptive controller arguments and
+backend admission flag. Recreate sampler handles with the new SDK on both ends.
 
 ## Tinker compatibility and extensions
 
@@ -213,8 +199,7 @@ account automatically from that key, so you should not pass `account_id` to
   into a trainer-first run when migrating a deployment-owned run.
 - Promote by checkpoint `name` from the checkpoint list. For older checkpoints
   with missing trainer storage metadata, contact Fireworks support.
-- Use `FixedConcurrencyController` when a fixed sampler limit is needed.
-  Use a named string for the hotload cache policy and `extra_sampling` for the
+- Use a named string for the hotload cache policy and `extra_sampling` for the
   extra-draw score-centering estimator.
 
 ## Using training shapes

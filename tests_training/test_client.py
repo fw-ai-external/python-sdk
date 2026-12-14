@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import base64
 import pickle
 import asyncio
@@ -49,7 +48,6 @@ from fireworks.training.sdk.managed import (
 )
 from fireworks.training.sdk._constants import CLEANUP_DEPLOYMENT_ON_CLOSE_SCALE_TO_ZERO
 from fireworks.training.sdk.deployment import DeploymentConfig
-from fireworks.training.sdk.concurrency import FixedConcurrencyController
 from fireworks.training.sdk._core.lib._auth_token_provider import ApiKeyAuthProvider as _FireworksApiKeyAuthProvider
 from fireworks.training.sdk._core.lib.public_interfaces.api_future import AwaitableConcurrentFuture
 
@@ -2266,7 +2264,7 @@ class TestFiretitanServiceClientManagedCompat:
         assert result is sampler_backend.get_sampling_client.return_value
         sampler_backend.hotload_saved_snapshot.assert_called_once_with("snapshot-1")
 
-    def test_create_sampling_client_uses_serverless_completions_route(self, caplog):
+    def test_create_sampling_client_uses_serverless_completions_route(self):
         svc = FiretitanServiceClient.__new__(FiretitanServiceClient)
         svc._sampler_backend = None
         svc._managed_config = None
@@ -2279,22 +2277,13 @@ class TestFiretitanServiceClientManagedCompat:
         # This service created run-1, so its checkpoints route through its own session.
         svc._training_clients = [SimpleNamespace(run_id="run-1", routing_matrix_format=None, r3_store_id=None)]
 
-        controller = FixedConcurrencyController(4)
-        sampler = svc.create_sampling_client(model_path="test-account/run-1/step-1", concurrency_controller=controller)
+        sampler = svc.create_sampling_client(model_path="test-account/run-1/step-1")
 
         expected_model = "accounts/test-account/trainingSessions/ts-abc123/checkpoints/test-account/run-1/step-1"
         assert sampler.deployment_sampler.base_url == "https://api.example.com/training/v1/serverless"
         assert sampler.deployment_sampler.model == expected_model
         assert sampler.deployment_sampler.api_key == "fw_test"
         assert sampler.deployment_sampler.additional_headers == {"X-Test-Header": "1"}
-        assert not hasattr(sampler, "concurrency_controller")
-        ignored_controller = FixedConcurrencyController(2)
-        with caplog.at_level(logging.WARNING):
-            sampler.concurrency_controller = ignored_controller
-        assert "Assigning concurrency_controller after sampling client creation has no effect." in caplog.text
-        assert "Client-side concurrency control will be retired." in caplog.text
-        assert sampler.concurrency_controller is ignored_controller
-        assert sampler.deployment_sampler.concurrency_controller is controller
         sampler.close()
 
     @pytest.mark.parametrize(
@@ -2542,42 +2531,6 @@ class TestFiretitanServiceClientManagedCompat:
         finally:
             restored.close()
 
-    def test_backend_managed_sampling_survives_process_transfer(self):
-        sampler = FiretitanSamplingClient.create(
-            inference_url="https://api.example.com",
-            model="test-model",
-            api_key="test-key",
-            backend_managed_concurrency=True,
-        )
-        pickled = pickle.loads(pickle.dumps(sampler))
-        handled = FiretitanSamplingClient.from_sampler_handle(sampler.get_sampler_handle(), api_key="test-key")
-        try:
-            assert sampler.deployment_sampler.concurrency_controller is None
-            assert pickled.deployment_sampler.concurrency_controller is None
-            assert handled.deployment_sampler.concurrency_controller is None
-        finally:
-            sampler.close()
-            pickled.close()
-            handled.close()
-
-    def test_service_sampler_applies_backend_mode_before_binding(self):
-        service = self._standalone_sampler_service()
-        original = FiretitanSamplingClient.create(
-            inference_url="https://api.example.com",
-            model="test-model",
-            api_key="test-key",
-        )
-        bound = service.create_sampling_client(
-            deployment_sampler=original.deployment_sampler,
-            backend_managed_concurrency=True,
-        )
-        try:
-            assert bound.deployment_sampler.concurrency_controller is None
-            assert original.deployment_sampler.concurrency_controller is not None
-        finally:
-            bound.close()
-            original.close()
-
     def test_binding_applies_overrides_without_mutating_the_supplied_sampler(self):
         service = self._standalone_sampler_service()
         original = FiretitanSamplingClient.create(
@@ -2586,37 +2539,20 @@ class TestFiretitanServiceClientManagedCompat:
             api_key="test-key",
         )
         original_sampler = original.deployment_sampler
-        original_controller = original_sampler.concurrency_controller
         tokenizer = object()
-        controller = object()
         bound = service.create_sampling_client(
             None,
             None,
             None,
             original_sampler,
             tokenizer=tokenizer,
-            concurrency_controller=controller,
         )
         try:
             assert bound.deployment_sampler.tokenizer is tokenizer
-            assert bound.deployment_sampler.concurrency_controller is controller
             assert original_sampler.tokenizer is None
-            assert original_sampler.concurrency_controller is original_controller
         finally:
             bound.close()
             original.close()
-
-    def test_default_handle_omits_backend_mode_for_older_receivers(self):
-        client = FiretitanSamplingClient.create(
-            inference_url="https://api.example.com",
-            model="test-model",
-            api_key="test-key",
-        )
-        try:
-            fields = json.loads(base64.urlsafe_b64decode(client.get_sampler_handle()))
-            assert "backend_managed_concurrency" not in fields
-        finally:
-            client.close()
 
     def test_firetitan_sampling_client_pickle_roundtrip(self, monkeypatch):
         # Tinker parity: the pickle carries the connection state, credentials
@@ -2637,11 +2573,6 @@ class TestFiretitanServiceClientManagedCompat:
                 == "accounts/test-account/trainingSessions/ts-remote456/checkpoints/test-account/run-0123456789abcdef0123456789abcdef/step-2"
             )
             assert restored.deployment_sampler.additional_headers == {"X-Test-Header": "1"}
-            # In-flight accounting is per process: workers get their own controller.
-            assert (
-                restored.deployment_sampler.concurrency_controller
-                is not sampler.deployment_sampler.concurrency_controller
-            )
         finally:
             sampler.close()
             restored.close()
@@ -2657,7 +2588,6 @@ class TestFiretitanServiceClientManagedCompat:
                 "CF-Access-Client-Secret": "cf_hdr_secret",
                 "X-Keep": "1",
             },
-            concurrency_controller=FixedConcurrencyController(7),
         )
         sampler.deployment_sampler.negotiate_routing_matrix_format("parquet_v1", "store-1")
         handle = sampler.get_sampler_handle()
@@ -2679,7 +2609,6 @@ class TestFiretitanServiceClientManagedCompat:
             )
             assert restored.deployment_sampler.additional_headers == {"X-Keep": "1"}
             assert restored.deployment_sampler.r3_store_id == "store-1"
-            assert restored.deployment_sampler.concurrency_controller.window_size == 7
         finally:
             restored.close()
 
@@ -2751,22 +2680,17 @@ class TestFiretitanServiceClientManagedCompat:
         assert sampler.deployment_sampler.additional_headers == expected
         sampler.close()
 
-    def test_firetitan_sampling_client_pickle_keeps_r3_guard_and_fixed_concurrency(self, monkeypatch):
+    def test_firetitan_sampling_client_pickle_keeps_r3_guard(self, monkeypatch):
         monkeypatch.setenv("FIREWORKS_API_KEY", "fw_worker")
         sampler = FiretitanSamplingClient.create(
             inference_url="https://api.example.com/training/v1/serverless",
             model="accounts/test-account/trainingSessions/ts-remote456",
             api_key="fw_main",
-            concurrency_controller=FixedConcurrencyController(7),
         )
         sampler.deployment_sampler._r3_binding_required = True
         restored = pickle.loads(pickle.dumps(sampler))
         try:
             assert restored.deployment_sampler._r3_binding_required is True
-            controller = restored.deployment_sampler.concurrency_controller
-            assert isinstance(controller, FixedConcurrencyController)
-            assert controller.window_size == 7
-            assert controller is not sampler.deployment_sampler.concurrency_controller
         finally:
             sampler.close()
             restored.close()

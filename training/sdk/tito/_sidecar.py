@@ -48,7 +48,6 @@ _RUNTIME_MODULES = (
     "_api_key_file.py",  # imported by _rest_client.py
     "_rest_client.py",
     "_sse.py",
-    "concurrency.py",
     "errors.py",
     "routing.py",
     "sampling.py",

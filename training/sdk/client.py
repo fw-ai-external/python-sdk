@@ -75,7 +75,6 @@ from fireworks.training.sdk.deployment import (
     DeploymentSampler,
 )
 from fireworks.training.sdk._wire.codec import V2UnsupportedError
-from fireworks.training.sdk.concurrency import FixedConcurrencyController, SamplingConcurrencyController
 from fireworks.training.sdk._rest_client import _RestClient
 from fireworks.training.sdk._core._client import resolve_training_base_url
 from fireworks.training.sdk._core.lib.comms import CommsV2APIFuture
@@ -266,9 +265,8 @@ DEFAULT_LORA_INIT_METHOD = "kaiming"
 class SamplingClientClosedError(RuntimeError):
     """A sampling request was cancelled because its ``FiretitanSamplingClient`` closed.
 
-    The request did not complete and no longer holds a concurrency slot, so it is
-    safe to resubmit on a live sampling client (for example, the one bound to the
-    newest snapshot after a weight sync).
+    The request did not complete. It is safe to resubmit on a live sampling
+    client, such as the one bound to the newest snapshot after a weight sync.
     """
 
 
@@ -324,9 +322,7 @@ class _SamplingClientPickleState:
     request_context: dict[str, Any] | None
     r3_store_id: str | None
     r3_binding_required: bool
-    fixed_concurrency: int | None
     api_key: str | None = None
-    backend_managed_concurrency: bool = False
 
 
 def _unpickle_firetitan_sampling_client(
@@ -354,10 +350,6 @@ def _unpickle_firetitan_sampling_client(
         workload_identity=workload_identity,
         tokenizer=tokenizer,
         additional_headers=state.additional_headers,
-        concurrency_controller=(
-            FixedConcurrencyController(state.fixed_concurrency) if state.fixed_concurrency is not None else None
-        ),
-        backend_managed_concurrency=getattr(state, "backend_managed_concurrency", False),
     )
     client.deployment_sampler._r3_binding_required = state.r3_binding_required
     if state.r3_store_id is not None:
@@ -391,14 +383,6 @@ class FiretitanSamplingClient(SamplingClient):
         self._pending_lock = threading.Lock()
         self._drain_thread: threading.Thread | None = None
 
-    def __setattr__(self, name: str, value: Any) -> None:
-        super().__setattr__(name, value)
-        if name == "concurrency_controller":
-            logger.warning(
-                "Assigning concurrency_controller after sampling client creation has no effect. "
-                "Client-side concurrency control will be retired."
-            )
-
     @classmethod
     def create(
         cls,
@@ -408,9 +392,7 @@ class FiretitanSamplingClient(SamplingClient):
         api_key: str | None = None,
         workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
         tokenizer: PreTrainedTokenizerBase | None = None,
-        concurrency_controller: SamplingConcurrencyController | None = None,
         additional_headers: dict[str, str] | None = None,
-        backend_managed_concurrency: bool = False,
     ) -> "FiretitanSamplingClient":
         """Build a Tinker-compatible client and the underlying sampler."""
         sampler = DeploymentSampler(
@@ -419,18 +401,12 @@ class FiretitanSamplingClient(SamplingClient):
             api_key=api_key,
             workload_identity=workload_identity,
             tokenizer=tokenizer,
-            concurrency_controller=concurrency_controller,
             additional_headers=additional_headers,
-            backend_managed_concurrency=backend_managed_concurrency,
         )
         return cls(sampler)
 
     def _pickle_state(self) -> _SamplingClientPickleState:
         sampler = self.deployment_sampler
-        # A fixed limit is caller configuration and carries over; any other
-        # controller holds per-process state, so each process gets the default.
-        controller = sampler.concurrency_controller
-        fixed_concurrency = controller.window_size if isinstance(controller, FixedConcurrencyController) else None
         return _SamplingClientPickleState(
             inference_url=sampler.base_url,
             model=sampler.model,
@@ -442,8 +418,6 @@ class FiretitanSamplingClient(SamplingClient):
             # Shared-storage capture uses the bound trainer store.
             r3_store_id=sampler.r3_store_id,
             r3_binding_required=bool(getattr(sampler, "_r3_binding_required", False)),
-            fixed_concurrency=fixed_concurrency,
-            backend_managed_concurrency=controller is None,
             api_key=None if extract_workload_identity_auth(sampler) is not None else sampler.api_key,
         )
 
@@ -452,9 +426,8 @@ class FiretitanSamplingClient(SamplingClient):
 
         Like Tinker's ``SamplingClient``, the pickle carries the connection
         state including the API key and headers, so a worker needs no
-        environment of its own. Each unpickled copy gets a fresh event loop,
-        HTTP clients and concurrency controller. The tokenizer is pickled with
-        the client, so it must be picklable (HuggingFace tokenizers are). Use
+        environment of its own. Each unpickled copy gets a fresh event loop
+        and HTTP clients. The tokenizer must also be picklable. Use
         ``get_sampler_handle`` to hand a sampler to another process without
         credentials.
 
@@ -486,8 +459,6 @@ class FiretitanSamplingClient(SamplingClient):
         headers = {key: value for key, value in state.additional_headers.items() if not _is_credential_header(key)}
         state = replace(state, additional_headers=headers, api_key=None)
         fields_ = asdict(state)
-        if not state.backend_managed_concurrency:
-            fields_.pop("backend_managed_concurrency")
         payload = json.dumps(fields_, separators=(",", ":"))
         return base64.urlsafe_b64encode(payload.encode()).decode()
 
@@ -871,9 +842,7 @@ class FiretitanSamplingClient(SamplingClient):
 
     async def _shutdown(self) -> None:
         # Cancel before closing transports: a request killed by aclose() instead
-        # surfaces as a transport error, which the concurrency controller reads as
-        # congestion, and its retry is stranded on a loop that is about to stop,
-        # so its caller never resolves.
+        # surfaces as a transport error and may try to retry on a stopped loop.
         current = asyncio.current_task()
         tasks = [task for task in asyncio.all_tasks() if task is not current]
         for task in tasks:
@@ -888,9 +857,8 @@ class FiretitanSamplingClient(SamplingClient):
         still generating. Those keep streaming on the previous snapshot so their
         trajectories continue; with requests in flight the drain runs in the
         background and this returns immediately. Requests still running after
-        ``drain_timeout_s`` are cancelled while the loop still runs, so each
-        releases its concurrency slot, and their futures fail with
-        :class:`SamplingClientClosedError`.
+        ``drain_timeout_s`` are cancelled while the loop still runs and
+        their futures fail with :class:`SamplingClientClosedError`.
         """
         if self._closed:
             return
@@ -5169,24 +5137,14 @@ class FiretitanServiceClient(ServiceClient):
         self,
         *args,
         training_client: FiretitanTrainingClient | None = None,
-        backend_managed_concurrency: bool = False,
         **kwargs,
     ):
-        if type(backend_managed_concurrency) is not bool:
-            raise TypeError("backend_managed_concurrency must be a bool")
         tokenizer = kwargs.pop("tokenizer", None)
-        concurrency_controller = kwargs.pop("concurrency_controller", None)
-        if backend_managed_concurrency and concurrency_controller is not None:
-            raise ValueError("backend_managed_concurrency cannot be combined with a client concurrency limit")
         sampler = self._create_sampling_client(*args, **kwargs)
         # A reused deployment backend must not change an earlier handle's protocol.
-        sampler.deployment_sampler = sampler.deployment_sampler._copy_for_r3_binding(
-            backend_managed_concurrency=backend_managed_concurrency,
-        )
+        sampler.deployment_sampler = sampler.deployment_sampler._copy_for_r3_binding()
         if tokenizer is not None:
             sampler.deployment_sampler.tokenizer = tokenizer
-        if concurrency_controller is not None:
-            sampler.deployment_sampler.concurrency_controller = concurrency_controller
         sampler.deployment_sampler._r3_binding_required = False
         if training_client is None and self._samples_remote_target(sampler.deployment_sampler.model):
             # Another session's or a standalone sampler's rollouts are not this
@@ -5394,9 +5352,7 @@ class FiretitanServiceClient(ServiceClient):
         model: str,
         *,
         tokenizer: Any | None = None,
-        concurrency_controller: SamplingConcurrencyController | None = None,
         inference_url: str | None = None,
-        backend_managed_concurrency: bool = False,
     ) -> DeploymentSampler:
         """Create a FireTitan-native sampler for an existing inference model."""
         sampler = DeploymentSampler(
@@ -5409,8 +5365,6 @@ class FiretitanServiceClient(ServiceClient):
             model=model,
             **self._rest_auth_kwargs("deployment sampling"),
             tokenizer=tokenizer,
-            concurrency_controller=concurrency_controller,
-            backend_managed_concurrency=backend_managed_concurrency,
         )
         return sampler
 
@@ -5421,8 +5375,6 @@ class FiretitanServiceClient(ServiceClient):
         timeout_s: float = 5400,
         cleanup_on_close: DeploymentCleanupOnClose | None = None,
         tokenizer: Any | None = None,
-        concurrency_controller: SamplingConcurrencyController | None = None,
-        backend_managed_concurrency: bool = False,
     ) -> DeploymentSampler:
         """Create or reuse an inference deployment and return a sampler for it.
 
@@ -5431,10 +5383,6 @@ class FiretitanServiceClient(ServiceClient):
         also reuses the resolved managed deployment shape unless the caller
         passes an explicit deployment shape.
         """
-        if type(backend_managed_concurrency) is not bool:
-            raise TypeError("backend_managed_concurrency must be a bool")
-        if backend_managed_concurrency and concurrency_controller is not None:
-            raise ValueError("backend_managed_concurrency cannot be combined with a client concurrency limit")
         if config.max_replica_count <= 0:
             raise ValueError("DeploymentConfig.max_replica_count must be positive for inference sampling.")
         deploy_mgr = self._managed_deployment_manager()
@@ -5465,9 +5413,7 @@ class FiretitanServiceClient(ServiceClient):
         return self.create_deployment_sampler_for_model(
             model,
             tokenizer=tokenizer,
-            concurrency_controller=concurrency_controller,
             inference_url=deploy_mgr.inference_url,
-            backend_managed_concurrency=backend_managed_concurrency,
         )
 
     async def create_sampling_client_async(
@@ -5494,8 +5440,6 @@ class FiretitanServiceClient(ServiceClient):
         *,
         tokenizer: Any | None = None,
         training_client: FiretitanTrainingClient | None = None,
-        concurrency_controller: SamplingConcurrencyController | None = None,
-        backend_managed_concurrency: bool = False,
     ) -> DeploymentSampler:
         """Return the FireTitan ``DeploymentSampler`` directly (not the Tinker wrapper).
 
@@ -5510,8 +5454,6 @@ class FiretitanServiceClient(ServiceClient):
             model_path=model_path,
             training_client=training_client,
             tokenizer=tokenizer,
-            concurrency_controller=concurrency_controller,
-            backend_managed_concurrency=backend_managed_concurrency,
         )
         # Transfer ownership from the unused wrapper to the caller. Its
         # destructor must not close the returned deployment sampler.
