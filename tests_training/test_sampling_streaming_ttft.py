@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import asyncio
 import threading
+from typing import Any
 
 import httpx
 import pytest
 
+from fireworks.training.sdk import sampling
 from fireworks.training.sdk.sampling import DeploymentSampler
 
 
@@ -65,20 +67,22 @@ def test_sampling_true_streaming_client_ttft():
 
 
 @pytest.mark.parametrize("header", [None, "application/vnd.example+json"])
-async def test_large_prompt_json_encoding_uses_worker_and_preserves_headers(monkeypatch, header):
+async def test_large_prompt_json_encoding_uses_worker_and_preserves_headers(
+    monkeypatch: pytest.MonkeyPatch, header: str | None
+) -> None:
     caller = threading.get_ident()
-    json_dumps = json.dumps
+    encode = sampling._encode_completion
     threads = []
 
-    def record(value, **kwargs):
+    def record(value: dict[str, Any]) -> bytes:
         threads.append(threading.get_ident())
-        return json_dumps(value, **kwargs)
+        return encode(value)
 
-    monkeypatch.setattr(json, "dumps", record)
+    monkeypatch.setattr(sampling, "_encode_completion", record)
     prompt = list(range(5000))
     expected = header or "application/json"
 
-    async def handler(request):
+    async def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers.get_list("Content-Type") == [expected]
         assert json.loads(await request.aread())["prompt"] == prompt
         return httpx.Response(200)

@@ -44,5 +44,5 @@ class _RdmaSamplerBackend:
     def remember_saved_snapshot(self, model_path: str, **kwargs) -> None:
         self.sampler.remember_saved_snapshot(model_path, **kwargs)
 
-    def get_sampling_client(self, tokenizer=None, concurrency_controller=None):
-        return self.sampler.get_sampling_client(tokenizer, concurrency_controller)
+    def get_sampling_client(self, tokenizer=None):
+        return self.sampler.get_sampling_client(tokenizer)

@@ -25,10 +25,7 @@ from fireworks.training.sdk.deployment import (
     DeploymentConfig,
     DeploymentManager,
     DeploymentSampler,
-    FixedConcurrencyController,
-    AdaptiveConcurrencyController,
     DeploymentSamplerTimeoutError,
-    SamplingConcurrencyController,
     _SSETruncationError,
     _deployment_hot_load_trainer_job,
 )
@@ -94,19 +91,6 @@ def _mock_async_completions_stream(sampler, return_value):
 
     sampler.async_completions_stream = _fake
 
-
-class TestDeploymentSamplerConcurrencyDefaults:
-    def test_defaults_to_adaptive_concurrency_controller(self):
-        sampler = _make_sampler()
-
-        assert isinstance(sampler._concurrency_controller, AdaptiveConcurrencyController)
-
-    def test_explicit_concurrency_controller_wins(self):
-        controller = FixedConcurrencyController(4)
-
-        sampler = _make_sampler(concurrency_controller=controller)
-
-        assert sampler._concurrency_controller is controller
 
 class TestDeploymentSamplerHeaders:
     def test_inference_headers_include_additional_headers(self):
@@ -2542,400 +2526,17 @@ class TestServerMetrics:
 
 
 # ---------------------------------------------------------------------------
-# AdaptiveConcurrencyController
-# ---------------------------------------------------------------------------
-
-
-class TestAdaptiveConcurrencyController:
-    def test_controllers_implement_shared_interface(self):
-        assert isinstance(FixedConcurrencyController(4), SamplingConcurrencyController)
-        assert isinstance(AdaptiveConcurrencyController(), SamplingConcurrencyController)
-
-    def test_initial_window(self):
-        ctrl = AdaptiveConcurrencyController(initial_window=16)
-        assert ctrl.window_size == 16
-
-    def test_initial_window_clamped_to_max_before_first_resize(self):
-        """Admission uses window_size, so an unclamped start (e.g. 8 * replica_count)
-        would admit more in-flight requests than max_window until the first resize.
-        """
-        ctrl = AdaptiveConcurrencyController(initial_window=32, max_window=8)
-        assert ctrl.window_size == 8
-        assert ctrl._window == 8.0
-
-        async def _test() -> None:
-            for _ in range(8):
-                await ctrl.acquire()
-            blocked = asyncio.create_task(ctrl.acquire())
-            await asyncio.sleep(0)
-            assert not blocked.done()
-            assert ctrl.in_flight == 8
-            blocked.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await blocked
-
-        asyncio.run(_test())
-
-    def test_initial_window_clamped_to_min(self):
-        ctrl = AdaptiveConcurrencyController(initial_window=1, min_window=4)
-        assert ctrl.window_size == 4
-
-    def test_acquire_release_basic(self):
-        ctrl = AdaptiveConcurrencyController(initial_window=2)
-
-        async def _test():
-            await ctrl.acquire()
-            await ctrl.acquire()
-            assert ctrl.in_flight == 2
-            ctrl.release()
-            ctrl.release()
-            assert ctrl.in_flight == 0
-
-        asyncio.run(_test())
-
-    def test_acquire_from_a_different_loop_than_construction(self):
-        """Built on the trainer's loop, acquired on the sampler's.
-
-        A loop-bound primitive created in __init__ raises "bound to a different
-        event loop" on every acquire, which surfaces as a gateway 500.
-        """
-        box = {}
-
-        async def _build():
-            box["ctrl"] = AdaptiveConcurrencyController(initial_window=2)
-
-        asyncio.run(_build())
-        ctrl = box["ctrl"]
-
-        async def _use():
-            await ctrl.acquire()
-            await ctrl.acquire()
-            assert ctrl.in_flight == 2
-            ctrl.release()
-            ctrl.release()
-
-        asyncio.run(_use())
-
-    def test_release_collects_but_does_not_adjust(self):
-        """release() collects metrics but does NOT change the window."""
-        ctrl = AdaptiveConcurrencyController(initial_window=10, ema_alpha=1.0)
-        ctrl.release(ServerMetrics(prefill_queue_duration=5.0))
-        assert ctrl.window_size == 10  # unchanged until step_completed()
-
-    def test_adjustment_interval_updates_within_step(self):
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=10,
-            prefill_queue_target=0.5,
-            multiplicative_decrease=0.5,
-            ema_alpha=1.0,
-            adjustment_interval=2,
-        )
-        ctrl.release(ServerMetrics(prefill_queue_duration=2.0))
-        assert ctrl.window_size == 10
-        ctrl.release(ServerMetrics(prefill_queue_duration=2.0))
-        assert ctrl.window_size == 5
-
-        summary = ctrl.step_completed()
-        assert summary["window"] == 5
-        assert "avg_pq" not in summary
-
-    def test_shrink_target_applies_immediately_and_debt_drains(self):
-        """Shrinking must reach its target even when every slot is in flight.
-
-        Slots that cannot be reclaimed now are recorded as debt and paid off by
-        subsequent releases; otherwise the window stalls exactly when the server
-        is most overloaded.
-        """
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=4,
-            prefill_queue_target=0.5,
-            multiplicative_decrease=0.5,
-            ema_alpha=1.0,
-            adjustment_interval=1,
-        )
-
-        async def _test() -> None:
-            for _ in range(4):
-                await ctrl.acquire()
-
-            ctrl.release(ServerMetrics(prefill_queue_duration=2.0))
-            # Target halves to 2 right away rather than stalling at 3.
-            assert ctrl.window_size == 2
-            assert ctrl._pending_decrease == 1
-
-            blocked_acquire = asyncio.create_task(ctrl.acquire())
-            await asyncio.sleep(0)
-            assert not blocked_acquire.done()
-
-            # Pays off the debt; still no free slot for the waiter.
-            ctrl.release()
-            await asyncio.sleep(0)
-            assert ctrl._pending_decrease == 0
-
-            # Now a slot frees up and the waiter is admitted.
-            ctrl.release()
-            await asyncio.wait_for(blocked_acquire, timeout=1.0)
-
-        asyncio.run(_test())
-
-    def test_prefill_adjustment_interval_ignores_releases_without_metrics(self) -> None:
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=10,
-            prefill_queue_target=0.5,
-            multiplicative_decrease=0.5,
-            ema_alpha=1.0,
-            adjustment_interval=2,
-        )
-        ctrl.release(ServerMetrics(prefill_queue_duration=2.0))
-        assert ctrl.window_size == 10
-
-        ctrl.release(None)
-        assert ctrl.window_size == 10
-
-        ctrl.release(ServerMetrics(prefill_queue_duration=2.0))
-        assert ctrl.window_size == 5
-
-    def test_status_adjustment_interval_counts_releases_without_metrics(self) -> None:
-        ctrl = AdaptiveConcurrencyController(initial_window=10, adjustment_interval=2)
-        ctrl.release(ServerMetrics(http_status_code=200))
-        assert ctrl.window_size == 10
-
-        ctrl.release(None)
-        assert ctrl.window_size == 11
-
-    def test_adjustment_interval_restarts_at_step_boundaries(self):
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=10,
-            prefill_queue_target=0.5,
-            multiplicative_decrease=0.5,
-            ema_alpha=1.0,
-            adjustment_interval=2,
-        )
-        ctrl.release(ServerMetrics(prefill_queue_duration=2.0))
-        ctrl.step_completed()
-        assert ctrl.window_size == 5
-
-        ctrl.release(ServerMetrics(prefill_queue_duration=2.0))
-        assert ctrl.window_size == 5
-
-    def test_adjustment_interval_must_be_non_negative(self):
-        with pytest.raises(ValueError, match="adjustment_interval must be non-negative"):
-            AdaptiveConcurrencyController(adjustment_interval=-1)
-
-    def test_step_completed_decrease_on_high_pq(self):
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=10,
-            prefill_queue_target=0.5,
-            multiplicative_decrease=0.5,
-            ema_alpha=1.0,
-        )
-        # Simulate a step with high prefill queue.
-        for _ in range(8):
-            ctrl.release(ServerMetrics(prefill_queue_duration=2.0))
-        summary = ctrl.step_completed()
-        assert ctrl.window_size < 10
-        assert summary["avg_pq"] == pytest.approx(2.0)
-
-    def test_step_completed_increase_on_low_pq(self):
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=4,
-            prefill_queue_target=1.0,
-            additive_increase=2.0,
-            ema_alpha=1.0,
-        )
-        for _ in range(8):
-            ctrl.release(ServerMetrics(prefill_queue_duration=0.1))
-        ctrl.step_completed()
-        assert ctrl._window > 4.0
-
-    def test_no_change_without_metrics(self):
-        ctrl = AdaptiveConcurrencyController(initial_window=8)
-        ctrl.release(None)
-        ctrl.step_completed()
-        assert ctrl.window_size == 8
-        assert ctrl.ema_prefill_queue is None
-
-    def test_missing_prefill_queue_warns_once_and_uses_success_status(self, caplog):
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=8,
-            additive_increase=2.0,
-            adjustment_interval=0,
-        )
-
-        with caplog.at_level(logging.WARNING):
-            ctrl.release(ServerMetrics(http_status_code=200))
-            ctrl.release(ServerMetrics(http_status_code=200))
-        summary = ctrl.step_completed()
-
-        assert ctrl.window_size == 10
-        assert summary["status_responses"] == 2
-        assert summary["congestion_responses"] == 0
-        assert caplog.text.count("prefill_queue_duration is unavailable") == 1
-
-    @pytest.mark.parametrize("status_code", [429, 503])
-    def test_missing_prefill_queue_decreases_on_congestion_status(self, status_code):
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=10,
-            multiplicative_decrease=0.5,
-            adjustment_interval=0,
-        )
-        ctrl.release(ServerMetrics(http_status_code=200))
-        ctrl.release(ServerMetrics(http_status_code=status_code))
-
-        summary = ctrl.step_completed()
-
-        assert ctrl.window_size == 5
-        assert summary["status_responses"] == 2
-        assert summary["congestion_responses"] == 1
-        assert summary["congestion_rate"] == pytest.approx(0.5)
-
-    def test_retry_exhaustion_does_not_shrink_serverless_twice(self):
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=64,
-            multiplicative_decrease=0.5,
-            adjustment_interval=0,
-        )
-        final_metrics = ServerMetrics(http_status_code=503, retry_attempt=5)
-
-        ctrl.release(final_metrics)
-        assert ctrl.window_size == 16
-        ctrl.note_retry_exhausted(final_metrics)
-        summary = ctrl.step_completed()
-
-        assert ctrl.window_size == 16
-        assert summary["congestion_events"] == 1
-        assert summary["retry_exhaustions"] == 1
-
-    def test_retry_exhaustion_does_not_shrink_dedicated_or_sse(self):
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=64,
-            adjustment_interval=0,
-            ema_alpha=1.0,
-            prefill_queue_target=0.5,
-        )
-        dedicated_metrics = ServerMetrics(
-            prefill_queue_duration=0.1,
-            http_status_code=503,
-            retry_attempt=5,
-        )
-
-        ctrl.release(dedicated_metrics)
-        ctrl.note_retry_exhausted(dedicated_metrics)
-        ctrl.note_retry_exhausted(None)
-        summary = ctrl.step_completed()
-
-        assert ctrl.window_size == 68
-        assert "retry_exhaustions" not in summary
-
-    def test_congestion_status_with_prefill_queue_stays_on_prefill_aimd(self):
-        """Dedicated 429/503 still carry prefill-queue headers; those must not
-        take the serverless immediate-shrink path."""
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=10,
-            additive_increase=1.0,
-            multiplicative_decrease=0.5,
-            adjustment_interval=0,
-            ema_alpha=1.0,
-            prefill_queue_target=0.5,
-        )
-        ctrl.release(
-            ServerMetrics(
-                http_status_code=429,
-                prefill_queue_duration=0.1,
-                retry_attempt=1,
-            )
-        )
-        assert ctrl.window_size == 10
-        summary = ctrl.step_completed()
-        assert "avg_pq" in summary
-        assert "congestion_responses" not in summary
-        assert ctrl.window_size == 14
-
-    def test_missing_prefill_queue_ignores_other_error_statuses(self):
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=8,
-            adjustment_interval=0,
-        )
-        ctrl.release(ServerMetrics(http_status_code=500))
-        ctrl.step_completed()
-
-        assert ctrl.window_size == 8
-
-    def test_ema_smoothing_across_steps(self):
-        ctrl = AdaptiveConcurrencyController(initial_window=10, ema_alpha=0.5, prefill_queue_target=1.0)
-        # Step 1: avg_pq = 0.4
-        ctrl.release(ServerMetrics(prefill_queue_duration=0.4))
-        ctrl.step_completed()
-        assert ctrl.ema_prefill_queue == pytest.approx(0.4)
-        # Step 2: avg_pq = 0.8
-        ctrl.release(ServerMetrics(prefill_queue_duration=0.8))
-        ctrl.step_completed()
-        assert ctrl.ema_prefill_queue == pytest.approx(0.5 * 0.8 + 0.5 * 0.4)
-
-    def test_repeated_congestion_floors_at_min(self):
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=16,
-            min_window=2,
-            prefill_queue_target=0.1,
-            multiplicative_decrease=0.5,
-            ema_alpha=1.0,
-        )
-        for _ in range(20):
-            ctrl.release(ServerMetrics(prefill_queue_duration=5.0))
-            ctrl.step_completed()
-        assert ctrl.window_size == 2
-
-    def test_repeated_good_metrics_caps_at_max(self):
-        ctrl = AdaptiveConcurrencyController(
-            initial_window=4,
-            max_window=16,
-            prefill_queue_target=1.0,
-            additive_increase=5.0,
-            ema_alpha=1.0,
-        )
-        for _ in range(100):
-            ctrl.release(ServerMetrics(prefill_queue_duration=0.01))
-            ctrl.step_completed()
-        assert ctrl.window_size == 16
-
-    def test_step_completed_resets_accumulators(self):
-        ctrl = AdaptiveConcurrencyController(initial_window=8)
-        ctrl.release(ServerMetrics(prefill_queue_duration=0.3, cached_prompt_tokens=10, prompt_tokens=100))
-        ctrl.release(ServerMetrics(prefill_queue_duration=0.5, cached_prompt_tokens=20, prompt_tokens=100))
-        summary = ctrl.step_completed()
-        assert summary["requests"] == 2
-        assert summary["avg_pq"] == pytest.approx(0.4)
-        assert summary["cache_hit_rate"] == pytest.approx(30 / 200)
-        # After step_completed, accumulators are reset.
-        summary2 = ctrl.step_completed()
-        assert summary2["requests"] == 0
-        assert "avg_pq" not in summary2
-
-
-# ---------------------------------------------------------------------------
 # Streaming completions
 # ---------------------------------------------------------------------------
 
 
 class TestStreamingCompletions:
-    def test_concurrency_controller_can_be_replaced(self):
-        initial = AdaptiveConcurrencyController(initial_window=8)
-        replacement = AdaptiveConcurrencyController(initial_window=32)
-        sampler = _make_sampler(concurrency_controller=initial)
-
-        sampler.concurrency_controller = replacement
-
-        assert sampler.concurrency_controller is replacement
-        assert sampler._concurrency_controller is replacement
-        sampler.close()
-
-    def test_streaming_with_adaptive_controller(self):
+    def test_streaming_records_prefill_queue_duration(self):
         import json as _json
 
         prompt_ids = [1, 2, 3]
         completion_ids = [400, 500]
-        ctrl = AdaptiveConcurrencyController(initial_window=8, ema_alpha=1.0)
-        sampler = _make_sampler(tokenizer=_make_mock_tokenizer(prompt_ids), concurrency_controller=ctrl)
+        sampler = _make_sampler(tokenizer=_make_mock_tokenizer(prompt_ids))
 
         chunk_data = {
             "choices": [
@@ -2962,12 +2563,7 @@ class TestStreamingCompletions:
         )
         assert len(results) == 1
         assert results[0].full_tokens == prompt_ids + completion_ids
-        # Metrics collected but window not adjusted yet.
-        assert ctrl.ema_prefill_queue is None
-        # Trigger step-level adjustment.
-        summary = ctrl.step_completed()
-        assert ctrl.ema_prefill_queue == pytest.approx(0.1)
-        assert summary["avg_pq"] == pytest.approx(0.1)
+        assert sampler.drain_metrics()[0].prefill_queue_duration == pytest.approx(0.1)
         sampler.close()
 
     def test_drained_metrics_include_client_latency_and_usage(self):
@@ -3011,7 +2607,7 @@ class TestStreamingCompletions:
         monkeypatch.setattr(sampling_module, "_RECENT_METRICS_MAX", 4)
         sampler = _make_sampler()
         for index in range(6):
-            sampler._release_concurrency(ServerMetrics(prompt_tokens=index))
+            sampler._record_attempt(ServerMetrics(prompt_tokens=index))
 
         assert [m.prompt_tokens for m in sampler.drain_metrics()] == [2, 3, 4, 5]
         sampler.close()
@@ -3019,8 +2615,7 @@ class TestStreamingCompletions:
 
 class TestAttemptRecords:
     """Contract: ``drain_metrics`` holds one record per completed or failed attempt,
-    each with its 1-based ``retry_attempt``; failures set ``error``. The
-    concurrency controller still sees only its congestion inputs, and draining
+    each with its 1-based ``retry_attempt``. Failures set ``error``. Draining
     does not erase the history timeout diagnostics read."""
 
     @staticmethod
@@ -3046,11 +2641,9 @@ class TestAttemptRecords:
             server_processing_time=0.1
         )
 
-    def _run(self, monkeypatch, failures, *, controller=None):
+    def _run(self, monkeypatch, failures):
         self._no_backoff(monkeypatch)
         sampler = _make_sampler(tokenizer=None)
-        if controller is not None:
-            sampler._concurrency_controller = controller
         attempts = {"n": 0}
 
         async def _fake(*args, **kwargs):
@@ -3089,26 +2682,9 @@ class TestAttemptRecords:
         assert self._summary(records) == [(1, 400, "HTTP 400")]
         assert records[0].response_request_id == "req-400"
 
-    def test_controller_sees_only_its_congestion_inputs(self, monkeypatch):
-        released = []
-        controller = MagicMock()
-
-        async def _acquire():
-            return None
-
-        controller.acquire = _acquire
-        controller.release = lambda metrics=None: released.append(metrics)
-        failures = [_SSETruncationError("truncated"), self._http_error(503)]
-        records, error = self._run(monkeypatch, failures, controller=controller)
-        assert error is None
-        # Truncation stays invisible to the controller; 503 and success reach it.
-        assert released[0] is None
-        assert released[1].http_status_code == 503
-        assert released[2] is records[2]
-
     def test_draining_keeps_timeout_diagnostic_history(self):
         sampler = _make_sampler(tokenizer=None)
-        sampler._release_concurrency(ServerMetrics(prefill_queue_duration=2.0, num_concurrent_requests=5))
+        sampler._record_attempt(ServerMetrics(prefill_queue_duration=2.0, num_concurrent_requests=5))
         assert len(sampler.drain_metrics()) == 1
         assert sampler.drain_metrics() == []
         diagnostic = sampler._recent_metrics_diagnostic()
@@ -3118,9 +2694,9 @@ class TestAttemptRecords:
 
     def test_metricless_failures_do_not_evict_timeout_evidence(self):
         sampler = _make_sampler(tokenizer=None)
-        sampler._release_concurrency(ServerMetrics(prefill_queue_duration=5.0))
+        sampler._record_attempt(ServerMetrics(prefill_queue_duration=5.0))
         for attempt in range(1, 41):
-            sampler._release_concurrency(
+            sampler._record_attempt(
                 ServerMetrics(transport_error=True, retry_attempt=attempt, error="ReadTimeout")
             )
         assert len(sampler.drain_metrics()) == 41
@@ -3133,7 +2709,7 @@ class TestAttemptRecords:
         clock = {"now": 1000.0}
         monkeypatch.setattr(sampling_module.time, "monotonic", lambda: clock["now"])
         sampler = _make_sampler(tokenizer=None)
-        sampler._release_concurrency(ServerMetrics(prefill_queue_duration=5.0))
+        sampler._record_attempt(ServerMetrics(prefill_queue_duration=5.0))
         assert "recent_prefill_queue_p95=5.0s" in sampler._recent_metrics_diagnostic()
         clock["now"] += sampling_module._DIAGNOSTIC_MAX_AGE_S + 1
         assert sampler._recent_metrics_diagnostic() == []
@@ -3143,16 +2719,7 @@ class TestAttemptRecords:
         import json as _json
 
         self._no_backoff(monkeypatch)
-        released = []
-        controller = MagicMock()
-
-        async def _acquire():
-            return None
-
-        controller.acquire = _acquire
-        controller.release = lambda metrics=None: released.append(metrics)
         sampler = _make_sampler(tokenizer=None)
-        sampler._concurrency_controller = controller
         # Complete token deltas pass stream validation, but a reordered echo
         # prefix must fail in the completion parser and mark the same attempt.
         chunk = {
@@ -3188,8 +2755,6 @@ class TestAttemptRecords:
             "req-parse",
         )
         assert records[0].error is not None
-        # One release, carrying the same record; no extra controller input.
-        assert len(released) == 1 and released[0] is records[0]
 
 class TestSseTruncationRetry:
     """Contract: only :class:`_SSETruncationError` triggers retry; other
@@ -3326,10 +2891,9 @@ class TestSamplerTimeoutDiagnostics:
         sampler = _make_sampler(
             tokenizer=None,
             model="accounts/test-account/deployments/test-deployment",
-            concurrency_controller=FixedConcurrencyController(16),
         )
         # Seed the bounded history that timeout diagnostics read.
-        sampler._release_concurrency(
+        sampler._record_attempt(
             ServerMetrics(
                 prefill_queue_duration=590.0,
                 generation_queue_duration=591.0,
@@ -3375,7 +2939,6 @@ class TestSamplerTimeoutDiagnostics:
         assert "prompt_tokens=3" in msg
         assert "max_tokens=40000" in msg
         assert "http_timeout=1200s" in msg
-        assert "sampler_concurrency_window=16" in msg
         assert f"workload={workload}" in msg
         assert f"recipe={recipe}" in msg
         assert "completions_per_prompt=4" in msg
@@ -3386,9 +2949,9 @@ class TestSamplerTimeoutDiagnostics:
         assert "recent_client_ttft_p95=599.0s" in msg
         assert "If they are elevated, reduce rollout concurrency" in msg
         assert "otherwise investigate gateway, network, or client timeout limits" in msg
-        assert "Timeout-like transient" in caplog.text
-        # retry line is tagged with the logical request id so the call is identifiable
-        assert "DeploymentSampler request " in caplog.text
+        assert not [r for r in caplog.records if r.name == "fireworks.training.sdk.sampling"]
+        assert exc_info.value.logical_request_id
+        assert len(exc_info.value.server_attempts) == attempts["n"]
         sampler.close()
 
     def test_read_timeout_exhaustion_raises_generic_sampler_timeout_diagnostic(self, monkeypatch):

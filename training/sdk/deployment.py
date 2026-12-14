@@ -1227,11 +1227,6 @@ from fireworks.training.sdk.sampling import (  # noqa: F401,E402
     SamplingRequestError,
     DeploymentSamplerTimeoutError,
 )
-from fireworks.training.sdk.concurrency import (  # noqa: F401,E402
-    FixedConcurrencyController,
-    AdaptiveConcurrencyController,
-    SamplingConcurrencyController,
-)
 
 
 def __getattr__(name: str):

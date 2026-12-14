@@ -771,7 +771,6 @@ class TestReviewHardening:
             _request_context={},
             r3_store_id=None,
             _r3_binding_required=False,
-            concurrency_controller=None,
             api_key="fw_stub",
             tokenizer=None,
         )

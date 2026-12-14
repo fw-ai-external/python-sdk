@@ -9,13 +9,24 @@ import uuid
 import random
 import asyncio
 import logging
-from math import ceil
+from math import ceil, isfinite
 from typing import TYPE_CHECKING, Any, List, Literal, Mapping, Iterator, AsyncIterator
 from contextlib import suppress, contextmanager
 from collections import deque
-from dataclasses import replace, dataclass
+from dataclasses import dataclass
 
 import httpx
+
+# The standalone TITO sidecar bundles this module without the training extras.
+try:
+    import orjson
+except ImportError:
+    orjson = None
+
+try:
+    import pydantic_core
+except ImportError:
+    pydantic_core = None
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -37,10 +48,6 @@ from fireworks.training.sdk.routing import (
     RoutingMatrixFormat,
     routing_has_gaps,
 )
-from fireworks.training.sdk.concurrency import (
-    AdaptiveConcurrencyController,
-    SamplingConcurrencyController,
-)
 from fireworks.training.sdk._rest_client import _RestClient
 from fireworks.training.sdk.sampling_observability import (
     REQUEST_ID_HEADER,
@@ -58,6 +65,37 @@ from fireworks.training.sdk.sampling_observability import (
 logger = logging.getLogger(__name__)
 
 _SSE_EVIDENCE_LIMIT = 16 * 1024 * 1024
+
+
+def _can_encode_completion_value(value: Any) -> bool:
+    # orjson also accepts dataclasses and maps non-finite floats to null.
+    # Leave arbitrary options to the strict stdlib encoder.
+    if type(value) is list:
+        return set(map(type, value)) <= {int, str}  # token IDs or stop sequences
+    if type(value) is float:
+        return isfinite(value)
+    return value is None or type(value) in (str, int, bool)
+
+
+def _encode_completion(payload: dict[str, Any]) -> bytes:
+    if orjson is not None:
+        with suppress(TypeError):  # e.g. integers outside orjson's 64-bit range
+            # Check options first so structured requests skip the full token scan.
+            options = (value for key, value in payload.items() if key != "prompt")
+            if all(map(_can_encode_completion_value, options)) and _can_encode_completion_value(payload["prompt"]):
+                return orjson.dumps(payload)
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _decode_completion_event(data: str) -> Any:
+    # Preserve arbitrary-size integers and non-finite logprobs. Fall back for
+    # inputs such as lone surrogate escapes accepted by the stdlib.
+    if pydantic_core is not None:
+        try:
+            return pydantic_core.from_json(data, allow_inf_nan=True, cache_strings="keys")
+        except ValueError:
+            pass
+    return json.loads(data)
 
 
 class _CompletionBody:
@@ -181,9 +219,7 @@ class ServerMetrics:
     pod_template_hash: str | None = None
     """Selected serving replica-set hash, when exposed by the deployment."""
     client_request_started_at: float | None = None
-    """Client monotonic timestamp after this attempt acquired an inference slot.
-    Used to distinguish old in-flight feedback after a concurrency reduction;
-    it is not a wall-clock timestamp or a server-provided header."""
+    """Client monotonic timestamp at the start of this HTTP attempt."""
 
     @staticmethod
     def from_headers(
@@ -320,10 +356,8 @@ class DeploymentSampler(_RestClient):
     Handles URL construction, auth headers, SSL verification, and basic
     retries -- so training scripts never do raw HTTP for sampling.
 
-    Set ``backend_managed_concurrency=True`` to send requests without a
-    client-side concurrency controller. The serving backend still applies its
-    own capacity limits; callers retain responsibility for bounding task creation.
-    The default remains adaptive client-side concurrency control.
+    Serving handles admission. Bound task creation in the rollout loop to
+    control how much pending work the application holds in memory.
 
     Example::
 
@@ -348,17 +382,11 @@ class DeploymentSampler(_RestClient):
         model: str,
         api_key: str | None = None,
         tokenizer: PreTrainedTokenizerBase | None = None,
-        concurrency_controller: SamplingConcurrencyController | None = None,
         *,
         workload_identity: Any | None = None,
         additional_headers: dict[str, str] | None = None,
         request_context: dict[str, Any] | None = None,
-        backend_managed_concurrency: bool = False,
     ):
-        if type(backend_managed_concurrency) is not bool:
-            raise TypeError("backend_managed_concurrency must be a bool")
-        if backend_managed_concurrency and concurrency_controller is not None:
-            raise ValueError("backend_managed_concurrency cannot be combined with a client concurrency limit")
         super().__init__(
             api_key=api_key,
             base_url=inference_url,
@@ -380,12 +408,7 @@ class DeploymentSampler(_RestClient):
         self._request_context = request_context
         self.r3_store_id: str | None = None
 
-        if concurrency_controller is None and not backend_managed_concurrency:
-            concurrency_controller = AdaptiveConcurrencyController()
-
-        self._concurrency_controller = concurrency_controller
-
-    def _copy_for_r3_binding(self, *, backend_managed_concurrency: bool = False) -> DeploymentSampler:
+    def _copy_for_r3_binding(self) -> DeploymentSampler:
         # Each binding owns its HTTP clients: closing or collecting another
         # handle must not close this one's transports or change its protocol.
         bound = DeploymentSampler(
@@ -394,10 +417,8 @@ class DeploymentSampler(_RestClient):
             api_key=None if self._workload_identity_auth is not None else self.api_key,
             workload_identity=self._workload_identity_auth,
             tokenizer=self.tokenizer,
-            concurrency_controller=None if backend_managed_concurrency else self.concurrency_controller,
             additional_headers=self.additional_headers,
             request_context=self._request_context,
-            backend_managed_concurrency=backend_managed_concurrency or self.concurrency_controller is None,
         )
         # One free-tier rate-limit notice per sampler, shared with its bindings.
         bound._free_tier_rate_limit_notice = self._free_tier_rate_limit_notice
@@ -509,29 +530,13 @@ class DeploymentSampler(_RestClient):
         url = f"{self.base_url}/inference/v1/completions"
         prompt = payload.get("prompt")
         if isinstance(prompt, list) and len(prompt) >= 4096:
-            body = await asyncio.to_thread(
-                lambda: json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-            )
+            body = await asyncio.to_thread(_encode_completion, payload)
             request_headers = httpx.Headers(headers)
             request_headers.setdefault("Content-Type", "application/json")
             request = client.build_request("POST", url, headers=request_headers, content=body, timeout=timeout)
         else:
             request = client.build_request("POST", url, headers=headers, json=payload, timeout=timeout)
         return await client.send(request, stream=True)
-
-    @property
-    def concurrency_controller(
-        self,
-    ) -> SamplingConcurrencyController | None:
-        """Concurrency controller used for subsequent sampling requests."""
-        return self._concurrency_controller
-
-    @concurrency_controller.setter
-    def concurrency_controller(
-        self,
-        controller: SamplingConcurrencyController | None,
-    ) -> None:
-        self._concurrency_controller = controller
 
     def _inference_headers(
         self,
@@ -716,7 +721,7 @@ class DeploymentSampler(_RestClient):
                 continue
 
             try:
-                chunk = json.loads(sse.data)
+                chunk = _decode_completion_event(sse.data)
             except (ValueError, TypeError) as exc:
                 if sse.event in {"ping", "heartbeat", "keepalive"}:
                     continue
@@ -909,8 +914,7 @@ class DeploymentSampler(_RestClient):
         """Sample n completions via streaming, firing n individual requests concurrently.
 
         Each completion is an independent async streaming request.
-        Server metrics from response headers are fed into the
-        ``AdaptiveConcurrencyController`` (if one was provided).
+        Use ``drain_metrics()`` to inspect per-attempt observations.
         Pass ``r3_ttl_seconds`` to set Parquet R3 retention (default: six hours).
         """
         if self.tokenizer is None:
@@ -1073,39 +1077,20 @@ class DeploymentSampler(_RestClient):
         error.attempts = attempts  # type: ignore[attr-defined]
         error.server_attempts = tuple(server_attempts)  # type: ignore[attr-defined]
 
-    async def _acquire_concurrency(self) -> None:
-        """Acquire a concurrency slot from the controller."""
-        if self._concurrency_controller is not None:
-            await self._concurrency_controller.acquire()
-
-    def _release_concurrency(
-        self,
-        server_metrics: ServerMetrics | None = None,
-        attempt_record: ServerMetrics | None = None,
-    ) -> None:
-        """Release a concurrency slot, feeding ``server_metrics`` to the controller.
-
-        ``attempt_record`` (defaulting to ``server_metrics``) is the telemetry
-        record of this attempt; it never reaches the controller, so failures the
-        controller does not treat as congestion signals stay invisible to it.
-        """
-        record = attempt_record if attempt_record is not None else server_metrics
-        if record is not None:
-            self._recent_metrics.append(record)
-            # Only observations timeout diagnostics can use, so a burst of
-            # metricless failures cannot evict the last serving-pressure evidence.
-            if any(
-                value is not None
-                for value in (
-                    record.prefill_queue_duration,
-                    record.generation_queue_duration,
-                    record.client_ttft,
-                    record.num_concurrent_requests,
-                )
-            ):
-                self._diagnostic_metrics.append((time.monotonic(), record))
-        if self._concurrency_controller is not None:
-            self._concurrency_controller.release(server_metrics)
+    def _record_attempt(self, record: ServerMetrics) -> None:
+        self._recent_metrics.append(record)
+        # Only observations timeout diagnostics can use, so a burst of
+        # metricless failures cannot evict the last serving-pressure evidence.
+        if any(
+            value is not None
+            for value in (
+                record.prefill_queue_duration,
+                record.generation_queue_duration,
+                record.client_ttft,
+                record.num_concurrent_requests,
+            )
+        ):
+            self._diagnostic_metrics.append((time.monotonic(), record))
 
     def drain_metrics(self) -> list[ServerMetrics]:
         """Return and clear the ServerMetrics collected since the last drain.
@@ -1150,35 +1135,12 @@ class DeploymentSampler(_RestClient):
     _RETRY_TIMEOUT_STATUS_CODES = (408, 504)
     _RL_TIMEOUT_WORKLOADS = ("async_rl_rollout", "rl_rollout")
 
-    async def _backoff_after_transient(
-        self,
-        label: str,
-        attempt: int,
-        current_backoff: float,
-        diagnostic: str | None = None,
-        retry_after_s: float | None = None,
-        logical_request_id: str | None = None,
-    ) -> float:
-        """Sleep with jittered exponential backoff and return the next backoff.
-
-        Caller is responsible for the retryability decision; this helper
-        just emits the per-attempt log line and sleeps. The line is tagged with
-        the logical request id so a user can see which sampling call is being
-        retried (and correlate with the terminal error / server logs).
-
-        When the server sent a ``Retry-After`` (``retry_after_s``), honor it as
-        a floor on the sleep, still bounded by ``_RETRY_MAX_BACKOFF_S`` so a
-        hostile or mis-set header cannot stall a rollout indefinitely.
-        """
+    async def _backoff_after_transient(self, current_backoff: float, retry_after_s: float | None) -> float:
+        """Honor Retry-After as a floor capped at the maximum backoff."""
         jittered = current_backoff * (0.5 + random.random())
         sleep_s = jittered
         if retry_after_s is not None:
             sleep_s = max(jittered, min(retry_after_s, self._RETRY_MAX_BACKOFF_S))
-        tag = f"DeploymentSampler request {logical_request_id}: " if logical_request_id else ""
-        line = f"{tag}Transient {label} (attempt {attempt}/{self._RETRY_MAX_ATTEMPTS}); retrying after {sleep_s:.1f}s."
-        if diagnostic:
-            line = f"{line} {diagnostic}"
-        logger.warning("%s", line)
         await asyncio.sleep(sleep_s)
         return min(current_backoff * 2, self._RETRY_MAX_BACKOFF_S)
 
@@ -1248,35 +1210,19 @@ class DeploymentSampler(_RestClient):
         max_tokens: int,
         kwargs: dict[str, Any],
         diagnostic_context: Any,
-        *,
-        exhausted: bool,
     ) -> str:
         http_timeout = kwargs.get("http_timeout", 600)
         is_rl_rollout = (
             isinstance(diagnostic_context, dict) and diagnostic_context.get("workload") in self._RL_TIMEOUT_WORKLOADS
         )
-        if exhausted:
-            summary = "DeploymentSampler request failed after exhausting retries on a timeout-like error."
-        else:
-            summary = "Timeout-like transient."
         fields = [
-            summary,
+            "DeploymentSampler request failed after exhausting retries on a timeout-like error.",
             f"raw_error={label}",
             f"model={self.model}",
             f"prompt_tokens={len(prompt_ids)}",
             f"max_tokens={max_tokens}",
             f"http_timeout={http_timeout}s",
         ]
-        if not exhausted:
-            if is_rl_rollout and isinstance(diagnostic_context, dict):
-                max_concurrency = diagnostic_context.get("max_concurrency_rollout_sample")
-                if max_concurrency is not None:
-                    fields.append(f"max_concurrency_rollout_sample={max_concurrency}")
-                fields.append(
-                    "If this repeats and serving queue/TTFT metrics are high, "
-                    "reduce rollout concurrency/completion tokens or increase sampler capacity."
-                )
-            return " ".join(fields)
 
         if is_rl_rollout:
             fields.append(
@@ -1284,9 +1230,6 @@ class DeploymentSampler(_RestClient):
                 "are high, rollout sampling may be exceeding sampler capacity."
             )
 
-        window_size = getattr(self._concurrency_controller, "window_size", None)
-        if window_size is not None:
-            fields.append(f"sampler_concurrency_window={window_size}")
         fields.extend(self._format_timeout_diagnostic_context(diagnostic_context))
         fields.extend(self._recent_metrics_diagnostic())
         if is_rl_rollout:
@@ -1371,9 +1314,7 @@ class DeploymentSampler(_RestClient):
         if self._is_timeout_like_transient(transient):
             # Preserve the existing rich timeout diagnostic as the message while
             # attaching the structured attempt history.
-            message = self._timeout_diagnostic(
-                label, prompt_ids, max_tokens, kwargs, diagnostic_context, exhausted=True
-            )
+            message = self._timeout_diagnostic(label, prompt_ids, max_tokens, kwargs, diagnostic_context)
             error = DeploymentSamplerTimeoutError(message, **common)
         else:
             error = SamplingRequestError(**common)
@@ -1452,15 +1393,8 @@ class DeploymentSampler(_RestClient):
         context = self._build_context(sampling_context)
 
         for attempt in range(1, self._RETRY_MAX_ATTEMPTS + 1):
-            try:
-                await self._acquire_concurrency()
-            except asyncio.CancelledError as exc:
-                self._attach_attempt_context(exc, logical_request_id, len(server_attempts), server_attempts)
-                raise
             attempt_started_at = time.monotonic()
             server_metrics: ServerMetrics | None = None
-            # Telemetry-only record for failures the controller never observes.
-            attempt_record: ServerMetrics | None = None
             transient: BaseException | None = None
             label = ""
             try:
@@ -1473,17 +1407,16 @@ class DeploymentSampler(_RestClient):
                 )
                 server_metrics.retry_attempt = attempt
             except _UpstreamStreamError as e:
-                attempt_record = ServerMetrics(
+                server_metrics = ServerMetrics(
                     http_status_code=getattr(e, "_fireworks_wire_status", None),
                     response_request_id=getattr(e, "_fireworks_response_request_id", None),
                     retry_attempt=attempt,
                     error=ERROR_KIND_UPSTREAM_STREAM,
                 )
-                server_metrics = replace(attempt_record, http_status_code=e.upstream_status)
                 transient, label = e, "upstream stream error"
             except _SSETruncationError as e:
                 # HTTP 200 whose stream closed before completing.
-                attempt_record = ServerMetrics(
+                server_metrics = ServerMetrics(
                     http_status_code=getattr(e, "_fireworks_wire_status", 200),
                     response_request_id=getattr(e, "_fireworks_response_request_id", None),
                     retry_attempt=attempt,
@@ -1491,16 +1424,16 @@ class DeploymentSampler(_RestClient):
                 )
                 transient, label = e, "SSE truncation"
             except httpx.HTTPStatusError as e:
+                server_metrics = ServerMetrics.from_headers(
+                    dict(e.response.headers),
+                    http_status_code=e.response.status_code,
+                    retry_attempt=attempt,
+                )
+                server_metrics.error = f"HTTP {e.response.status_code}"
                 if e.response.status_code not in self._RETRY_HTTP_TRANSIENT_CODES:
                     # Non-retryable (e.g. 400/401/403/404/409/422): fail fast
                     # with the same raw HTTP error and additive private context.
                     self._attach_serverless_gateway_source(e, e)
-                    attempt_record = ServerMetrics.from_headers(
-                        dict(e.response.headers),
-                        http_status_code=e.response.status_code,
-                        retry_attempt=attempt,
-                    )
-                    attempt_record.error = f"HTTP {e.response.status_code}"
                     server_attempts.append(
                         SampledServerAttempt(
                             index=attempt,
@@ -1508,17 +1441,11 @@ class DeploymentSampler(_RestClient):
                             status_code=e.response.status_code,
                             error_kind=self._classify_transient(e),
                             response_request_id=extract_request_id(e.response.headers),
-                            server_metrics=attempt_record,
+                            server_metrics=server_metrics,
                         )
                     )
                     self._attach_attempt_context(e, logical_request_id, attempt, server_attempts)
                     raise
-                server_metrics = ServerMetrics.from_headers(
-                    dict(e.response.headers),
-                    http_status_code=e.response.status_code,
-                    retry_attempt=attempt,
-                )
-                server_metrics.error = f"HTTP {e.response.status_code}"
                 transient, label = e, f"HTTP {e.response.status_code}"
             except self._RETRY_HTTPX_CONNECTION_EXC as e:
                 server_metrics = ServerMetrics(transport_error=True, retry_attempt=attempt, error=type(e).__name__)
@@ -1530,7 +1457,7 @@ class DeploymentSampler(_RestClient):
             except Exception as e:
                 status = getattr(e, "_fireworks_http_status", None)
                 request_id = getattr(e, "_fireworks_response_request_id", None)
-                attempt_record = ServerMetrics(
+                server_metrics = ServerMetrics(
                     retry_attempt=attempt,
                     error=type(e).__name__,
                     http_status_code=status,
@@ -1543,20 +1470,15 @@ class DeploymentSampler(_RestClient):
                         status_code=status,
                         response_request_id=request_id,
                         error_kind=type(e).__name__,
-                        server_metrics=attempt_record,
+                        server_metrics=server_metrics,
                     )
                 )
                 self._attach_attempt_context(e, logical_request_id, attempt, server_attempts)
                 raise
             finally:
-                # A caller may cancel a live stream (for example, a bounded
-                # rollout timeout or scheduler shutdown), and contract/parser
-                # failures may bypass the retryable exception branches above.
-                # Every successful acquire must release exactly once.
-                for metrics in (server_metrics, attempt_record):
-                    if metrics is not None:
-                        metrics.client_request_started_at = attempt_started_at
-                self._release_concurrency(server_metrics, attempt_record)
+                if server_metrics is not None:
+                    server_metrics.client_request_started_at = attempt_started_at
+                    self._record_attempt(server_metrics)
 
             if transient is None:
                 try:
@@ -1580,8 +1502,7 @@ class DeploymentSampler(_RestClient):
                     # included in payload-free logs or as_error_record().
                     e._fireworks_sampled_response = result
                     e._fireworks_prompt_token_ids = tuple(prompt_ids)
-                    # The attempt's record is already drained-visible; mark that same
-                    # record failed (the controller already consumed it unchanged).
+                    # Mark the same record exposed by drain_metrics() as failed.
                     if server_metrics is not None:
                         server_metrics.error = type(e).__name__
                     upstream_response_id = str(result["id"]) if result.get("id") else None
@@ -1645,14 +1566,11 @@ class DeploymentSampler(_RestClient):
                     error_kind=error_kind,
                     response_request_id=request_id,
                     upstream_response_id=getattr(transient, "_fireworks_upstream_response_id", None),
-                    server_metrics=attempt_record if attempt_record is not None else server_metrics,
+                    server_metrics=server_metrics,
                 )
             )
 
             if attempt == self._RETRY_MAX_ATTEMPTS or not retryable:
-                notify = getattr(self._concurrency_controller, "note_retry_exhausted", None)
-                if callable(notify):
-                    notify(server_metrics)
                 terminal = self._terminal_error(
                     transient,
                     attempts=attempt,
@@ -1675,27 +1593,8 @@ class DeploymentSampler(_RestClient):
                 if notice is None:
                     notice = self._free_tier_rate_limit_notice = _FreeTierRateLimitNotice()
                 notice.observe(response)
-            diagnostic = (
-                self._timeout_diagnostic(
-                    label,
-                    prompt_ids,
-                    max_tokens,
-                    kwargs,
-                    diagnostic_context,
-                    exhausted=False,
-                )
-                if self._is_timeout_like_transient(transient)
-                else None
-            )
             try:
-                backoff = await self._backoff_after_transient(
-                    label,
-                    attempt,
-                    backoff,
-                    diagnostic=diagnostic,
-                    retry_after_s=retry_after_s,
-                    logical_request_id=logical_request_id,
-                )
+                backoff = await self._backoff_after_transient(backoff, retry_after_s=retry_after_s)
             except asyncio.CancelledError as exc:
                 self._attach_attempt_context(exc, logical_request_id, attempt, server_attempts)
                 raise
