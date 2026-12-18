@@ -43,7 +43,6 @@ from fireworks.training.sdk.managed import (
     _ManagedTinkerConfig,
     _TinkerSamplerBackend,
     _build_trainer_job_config,
-    _create_or_reattach_deployment,
     _create_or_reattach_deployment_result,
 )
 from fireworks.training.sdk._constants import CLEANUP_DEPLOYMENT_ON_CLOSE_SCALE_TO_ZERO
@@ -2050,12 +2049,12 @@ class TestFiretitanServiceClientManagedCompat:
             reattach_poll_interval_s=0.01,
         )
 
-        deployment = _create_or_reattach_deployment(
+        deployment = _create_or_reattach_deployment_result(
             deploy_mgr,
             config,
             trainer_job_name="accounts/acct/rlorTrainerJobs/job-1",
             deployment_shape=None,
-        )
+        ).deployment
 
         assert deployment.deployment_id == "dep-1"
         deploy_mgr.reattach_trainer.assert_called_once_with(
@@ -2084,12 +2083,12 @@ class TestFiretitanServiceClientManagedCompat:
             deployment_id="dep-1",
         )
 
-        deployment = _create_or_reattach_deployment(
+        deployment = _create_or_reattach_deployment_result(
             deploy_mgr,
             config,
             trainer_job_name="accounts/acct/rlorTrainerJobs/job-1",
             deployment_shape=None,
-        )
+        ).deployment
 
         assert deployment is existing
         deploy_mgr.reattach_trainer.assert_called_once_with(
@@ -2168,7 +2167,7 @@ class TestFiretitanServiceClientManagedCompat:
             hot_load_transition_type="SYNC",
         )
 
-        _create_or_reattach_deployment(
+        _create_or_reattach_deployment_result(
             deploy_mgr,
             config,
             trainer_job_name="accounts/acct/rlorTrainerJobs/job-1",
@@ -2195,12 +2194,12 @@ class TestFiretitanServiceClientManagedCompat:
             base_model="accounts/acct/models/base",
         )
 
-        deployment = _create_or_reattach_deployment(
+        deployment = _create_or_reattach_deployment_result(
             deploy_mgr,
             config,
             trainer_job_name="accounts/acct/rlorTrainerJobs/job-1",
             deployment_shape="accounts/acct/deploymentShapes/ds/versions/1",
-        )
+        ).deployment
 
         assert deployment.deployment_id == "generated-dep"
         deploy_mgr.get.assert_not_called()

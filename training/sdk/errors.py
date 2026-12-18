@@ -422,6 +422,13 @@ def _copy_training_error_source(
     return _attach_training_error_source(exc, source)
 
 
+def _first_error_info(value: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    # lazy: older Cookbook sidecars copy errors.py without the compatibility module.
+    from ._deprecated import _first_error_info as legacy_first_error_info
+
+    return legacy_first_error_info(value)
+
+
 def _compatibility_error_info(value: Any) -> tuple[str | None, dict[str, str]]:
     """Return the legacy narrow public view of the first ErrorInfo detail.
 
@@ -442,16 +449,6 @@ def _compatibility_error_info(value: Any) -> tuple[str | None, dict[str, str]]:
         if isinstance(candidate, str) and candidate.strip():
             return candidate.strip(), _compatibility_error_info_metadata(detail.get("metadata"))
     return None, {}
-
-
-def _first_error_info(value: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    details = value.get("details", [])
-    if not isinstance(details, list):
-        return None
-    for detail in details:
-        if isinstance(detail, Mapping) and detail.get("@type") == _ERROR_INFO_TYPE:
-            return detail
-    return None
 
 
 def _legacy_error_info_projection(

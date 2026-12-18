@@ -80,8 +80,8 @@ def test_independent_architecture_is_restrictive(monkeypatch: pytest.MonkeyPatch
 @pytest.mark.parametrize("override", OVERRIDES[1:])
 def test_unrelated_model_uses_installed_k2_reader(monkeypatch: pytest.MonkeyPatch, override: str) -> None:
     # lazy: the installed reader is optional outside tokenizer-using clients.
-    from fireworks.training.sdk import kimi_k2_tokenizer
-    from fireworks.training.sdk.kimi_k2_identity import PROFILES, get_k2_profile
+    from fireworks.training.sdk.kimi import k2 as kimi_k2_tokenizer
+    from fireworks.training.sdk.kimi.k2_identity import PROFILES, get_k2_profile
 
     calls = []
     sentinel = object()
@@ -99,7 +99,7 @@ def test_unrelated_model_uses_installed_k2_reader(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.parametrize("reader", ["sampling", "training"])
 def test_selected_k3_context_keeps_native_dispatch(monkeypatch: pytest.MonkeyPatch, model: str, reader: str) -> None:
     # lazy: exercise native dispatch without loading tokenizer data or checkpoint code.
-    from fireworks.training.sdk import kimi_native_tokenizer
+    from fireworks.training.sdk.kimi import k3 as kimi_native_tokenizer
 
     sentinel = object()
     monkeypatch.setattr(kimi_native_tokenizer, "load_native_tokenizer", lambda *_a, **_k: sentinel)

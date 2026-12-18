@@ -46,6 +46,10 @@ from fireworks.training.sdk.deployment import (
     normalize_hot_load_transition_type,
     _effective_hot_load_transition_type,
 )
+from fireworks.training.sdk._deprecated import (
+    _get_or_create_trainer as _get_or_create_trainer,
+    _create_or_reattach_deployment as _create_or_reattach_deployment,
+)
 from fireworks.training.sdk._snapshot_chain import (
     build_incremental_metadata,
 )
@@ -776,22 +780,6 @@ def _reference_managed_config(config: _ManagedTinkerConfig) -> _ManagedTinkerCon
     )
 
 
-def _get_or_create_trainer(
-    trainer_mgr: TrainerJobManager,
-    config: _ManagedTinkerConfig,
-    *,
-    max_context_length: int | None,
-    profile_training_shape: str | None,
-) -> TrainerServiceEndpoint:
-    started_trainer = _start_or_reuse_trainer(
-        trainer_mgr,
-        config,
-        max_context_length=max_context_length,
-        profile_training_shape=profile_training_shape,
-    )
-    return _wait_for_started_trainer(trainer_mgr, started_trainer.job, config)
-
-
 _RESUMABLE_TRAINER_STATES = frozenset(
     {
         "JOB_STATE_FAILED",
@@ -970,21 +958,6 @@ def _deployment_shape_conflict(requested: str | None, existing_version: str | No
     if not requested or not existing_version:
         return False
     return requested.split("/versions/")[0] != existing_version.split("/versions/")[0]
-
-
-def _create_or_reattach_deployment(
-    deploy_mgr: DeploymentManager,
-    config: _ManagedTinkerConfig,
-    *,
-    trainer_job_name: str,
-    deployment_shape: str | None,
-) -> DeploymentInfo:
-    return _create_or_reattach_deployment_result(
-        deploy_mgr,
-        config,
-        trainer_job_name=trainer_job_name,
-        deployment_shape=deployment_shape,
-    ).deployment
 
 
 def _create_or_reattach_deployment_result(

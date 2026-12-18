@@ -19,7 +19,8 @@ import pytest
 from tokenizers import Tokenizer, models
 from transformers import AutoTokenizer
 
-from fireworks.training.sdk import tokenizer_identity, kimi_native_tokenizer as native
+from fireworks.training.sdk import tokenizer_identity
+from fireworks.training.sdk.kimi import k3 as native
 from fireworks.training.sdk.client import FiretitanTrainingClient
 from fireworks.training.sdk.sampling import DeploymentSampler
 from fireworks.training.sdk._core.lib.public_interfaces.sampling_client import _load_tokenizer_from_model_info
@@ -208,7 +209,7 @@ def test_sdk_vendors_match_reviewed_lint_adapted_profile_sources():
         ("kimi_k3", "b04b6ecd223d0b8519c5926f095f9531e97396c915595674effcc39fd4658323"),
         ("kimi_k31", "5ca26282a0f72a6786addd95958a8117605d02ecbec9951ae9b67e54a121ddd5"),
     ):
-        directory = Path(native.__file__).parent / "_vendored" / profile
+        directory = Path(native.__file__).parents[1] / "_vendored" / profile
         assert hashlib.sha256((directory / "encoding_k3.py").read_bytes()).hexdigest() == digest
         assert (directory / "LICENSE").is_file()
         assert (directory / "PROVENANCE.md").is_file()
@@ -219,13 +220,26 @@ _DATA_FILES = ("config.json", "tiktoken.model", "tokenizer_config.json")
 
 @pytest.fixture(scope="module", params=["kimi_k3", "kimi_k31"])
 def hub_cache(request, tmp_path_factory):
-    """A real Hub cache of one pinned profile, written online with its tree listing."""
-    from huggingface_hub import snapshot_download
+    """A real Hub cache of one pinned profile, including its tree listing."""
+    from huggingface_hub import constants, snapshot_download
 
     profile = request.param
     if os.environ.get("KIMI_K3_MODEL_PATH" if profile == "kimi_k3" else "KIMI_K31_MODEL_PATH"):
         pytest.skip("needs a Hub-written cache with its tree listing; local model paths do not provide one")
     root = tmp_path_factory.mktemp(f"hub-{profile}")
+    if constants.HF_HUB_OFFLINE:
+        # Reuse only the pinned tokenizer files, never an entire model cache.
+        repo = "models--" + native.KIMI_REPOSITORY_BY_PROFILE[profile].replace("/", "--")
+        revision = native.KIMI_REVISION_BY_PROFILE[profile]
+        cache = Path(constants.HF_HUB_CACHE) / repo
+        for name in (*_DATA_FILES, "tokenization_kimi.py"):
+            relative = Path("snapshots", revision, name)
+            (root / repo / relative.parent).mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(cache / relative, root / repo / relative)
+        (root / repo / "trees").mkdir()
+        listing = Path("trees", f"{revision}.json")
+        shutil.copyfile(cache / listing, root / repo / listing)
+        return root, profile
     snapshot_download(
         native.KIMI_REPOSITORY_BY_PROFILE[profile],
         revision=native.KIMI_REVISION_BY_PROFILE[profile],
@@ -285,9 +299,9 @@ def test_local_files_only_uses_the_cache_without_offline_mode(hub_cache, tmp_pat
 
 def test_offline_provenance_file_is_verified_when_present(hub_cache, tmp_path, monkeypatch):
     repository, snapshot = _offline_cache(hub_cache, tmp_path, monkeypatch)
-    source = (snapshot / "tokenization_kimi.py").resolve()
+    source = (snapshot / "tokenization_kimi.py").read_text()
     (snapshot / "tokenization_kimi.py").unlink()
-    (snapshot / "tokenization_kimi.py").write_text(source.read_text() + "\n# tampered\n")
+    (snapshot / "tokenization_kimi.py").write_text(source + "\n# tampered\n")
     with pytest.raises(ValueError, match="tokenization_kimi.py: sha256"):
         native.load_native_tokenizer(repository)
 

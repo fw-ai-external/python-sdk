@@ -22,10 +22,10 @@ from transformers import AutoTokenizer, PreTrainedTokenizer, dynamic_module_util
 from tiktoken.load import load_tiktoken_bpe
 from transformers.convert_slow_tokenizer import bytes_to_unicode
 
-from fireworks.training.sdk import kimi_k2_tokenizer as native, kimi_native_tokenizer
+from fireworks.training.sdk.kimi import k2 as native, k3 as kimi_native_tokenizer
 from fireworks.training.sdk.client import FiretitanTrainingClient
 from fireworks.training.sdk.sampling import DeploymentSampler
-from fireworks.training.sdk.kimi_k2_identity import (
+from fireworks.training.sdk.kimi.k2_identity import (
     K26,
     K27,
     BASE,

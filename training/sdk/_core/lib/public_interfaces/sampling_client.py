@@ -15,7 +15,7 @@ from concurrent.futures import Future as ConcurrentFuture
 import fireworks.training.sdk._core as core
 from fireworks.training.sdk import types
 from fireworks.training.sdk._core._utils import lru_cache
-from fireworks.training.sdk.kimi_k2_identity import get_k2_profile
+from fireworks.training.sdk.kimi.k2_identity import get_k2_profile
 from fireworks.training.sdk._core.lib.sidecar import SidecarRPC, SidecarHandle, create_sidecar_handle
 from fireworks.training.sdk.tokenizer_identity import (
     is_code_free_model_name,
@@ -586,7 +586,7 @@ def _load_tokenizer_from_model_info(
         # Recognized reviewed Kimi K3/K3.1 data: build the id-identical fast
         # tokenizer from reviewed installed code. Checkpoint Python (the
         # auto_map TikTokenTokenizer) is never imported.
-        from fireworks.training.sdk.kimi_native_tokenizer import load_native_tokenizer
+        from fireworks.training.sdk.kimi.k3 import load_native_tokenizer
 
         return load_native_tokenizer(tokenizer_id, revision=kwargs.get("revision"))
 
@@ -599,7 +599,7 @@ def _load_tokenizer_from_model_info(
     )
     if not independent_code_free_context and (profile := get_k2_profile(tokenizer_id, base_model=model_name)):
         # lazy: only selected K2 profiles need the installed tiktoken reader.
-        from fireworks.training.sdk.kimi_k2_tokenizer import load_k2_tokenizer
+        from fireworks.training.sdk.kimi.k2 import load_k2_tokenizer
 
         return load_k2_tokenizer(tokenizer_id, revision=kwargs.get("revision"), profile=profile)
 
