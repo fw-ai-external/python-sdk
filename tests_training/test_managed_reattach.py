@@ -18,7 +18,6 @@ from fireworks.training.sdk.managed import (
     _TinkerSamplerBackend,
     _attach_managed_deployment,
     _deployment_shape_conflict,
-    _create_or_reattach_deployment,
     _create_or_reattach_deployment_result,
 )
 from fireworks.training.sdk.deployment import DeploymentInfo, DeploymentManager
@@ -130,7 +129,7 @@ def test_reattach_rejects_shape_mismatch_before_mutating():
     config = _ManagedTinkerConfig(base_model="accounts/acct/models/base", deployment_id="dep-1")
 
     with pytest.raises(ValueError, match="does not match the requested deployment_shape"):
-        _create_or_reattach_deployment(
+        _create_or_reattach_deployment_result(
             deploy_mgr,
             config,
             trainer_job_name="accounts/acct/rlorTrainerJobs/job-1",
@@ -151,7 +150,7 @@ def test_managed_deployment_does_not_inherit_trainer_skip_validations():
         skip_validations=True,
     )
 
-    _create_or_reattach_deployment(
+    _create_or_reattach_deployment_result(
         deploy_mgr,
         config,
         trainer_job_name="accounts/acct/rlorTrainerJobs/job-1",

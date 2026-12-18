@@ -336,3 +336,22 @@ family. Serverless full-state resume
 uses recorded checkpoint optimizer identity; weights-only resume can select a
 fresh typed `optimizer=` and otherwise defaults to AdamW. Legacy checkpoints
 without identity require explicit client creation and state loading.
+
+## Kimi import migration
+
+Importing a deprecated module emits a FutureWarning on first import. The old
+paths will be removed in a future release. Each alias resolves to the same
+module object as its replacement, including when restoring older pickles.
+
+| Deprecated module under fireworks.training.sdk | Replacement under fireworks.training.sdk |
+| --- | --- |
+| _kimi_k2_tools | kimi.tools |
+| kimi_k2_identity | kimi.k2_identity |
+| kimi_k2_tokenizer | kimi.k2 |
+| kimi_native_tokenizer | kimi.k3 |
+
+The private setup helpers in managed and the old error and field parsers
+now live in the compatibility module. Calling them through their original
+paths emits a FutureWarning. Use FiretitanServiceClient.from_firetitan_config
+for managed setup, parse_training_api_error for training errors, and the
+destination model's validation API for fields.

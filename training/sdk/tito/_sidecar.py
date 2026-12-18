@@ -46,6 +46,7 @@ _TERMINAL_ENGINE_LIMIT = 4096
 _RUNTIME_MODULES = (
     "__init__.py",
     "_api_key_file.py",  # imported by _rest_client.py
+    "_deprecated.py",  # compatibility parsers exported by errors.py
     "_rest_client.py",
     "_sse.py",
     "errors.py",

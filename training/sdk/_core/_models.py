@@ -17,8 +17,8 @@ from typing_extensions import (
 )
 
 import pydantic
-from pydantic.fields import FieldInfo
 
+from fireworks.training.sdk._deprecated import _construct_field as _construct_field
 from fireworks.training.sdk._core._types import Body, Query, Headers, Timeout, NotGiven, AnyMapping, HttpxRequestFiles
 from fireworks.training.sdk._core._utils import (
     PropertyInfo,
@@ -42,7 +42,6 @@ from fireworks.training.sdk._core._compat import (
     parse_obj,
     get_origin,
     is_literal_type,
-    field_get_default,
 )
 from fireworks.training.sdk._core._constants import RAW_RESPONSE_HEADER
 
@@ -79,18 +78,6 @@ class BaseModel(pydantic.BaseModel):
 
     def __str__(self) -> str:
         return repr(self)
-
-
-def _construct_field(value: object, field: FieldInfo, key: str) -> object:
-    if value is None:
-        return field_get_default(field)
-
-    type_ = field.annotation
-
-    if type_ is None:
-        raise RuntimeError(f"Unexpected field type is None for {key}")
-
-    return construct_type(value=value, type_=type_, metadata=getattr(field, "metadata", None))
 
 
 def is_basemodel(type_: type) -> bool:

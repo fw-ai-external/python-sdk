@@ -41,7 +41,7 @@ from pydantic import Field, BaseModel, StrictBool, field_validator, model_valida
 from fireworks.training.sdk import types
 from fireworks.training.sdk._core import TrainingError, APIStatusError, SamplingClient
 from fireworks.training.sdk._core._compat import model_dump as _training_model_dump
-from fireworks.training.sdk.kimi_k2_identity import get_k2_profile
+from fireworks.training.sdk.kimi.k2_identity import get_k2_profile
 from fireworks.training.sdk.tokenizer_identity import (
     is_code_free_model_name,
     is_minimax_m2_model_name,
@@ -3356,7 +3356,7 @@ class FiretitanTrainingClient(TrainingClient):
             # fast tokenizer from reviewed installed code. Checkpoint Python
             # (the auto_map TikTokenTokenizer) is never imported, and an
             # explicit trust_remote_code elsewhere cannot reopen it.
-            from fireworks.training.sdk.kimi_native_tokenizer import load_native_tokenizer
+            from fireworks.training.sdk.kimi.k3 import load_native_tokenizer
 
             return load_native_tokenizer(self._tokenizer_model)
         independent_code_free_context = (
@@ -3368,7 +3368,7 @@ class FiretitanTrainingClient(TrainingClient):
             profile := get_k2_profile(self._tokenizer_model, base_model=base_model)
         ):
             # lazy: only selected K2 profiles need the installed tiktoken reader.
-            from fireworks.training.sdk.kimi_k2_tokenizer import load_k2_tokenizer
+            from fireworks.training.sdk.kimi.k2 import load_k2_tokenizer
 
             return load_k2_tokenizer(self._tokenizer_model, profile=profile)
         if is_minimax_m2_model_name(base_model) or is_minimax_m2_tokenizer_source(self._tokenizer_model):
