@@ -45,10 +45,6 @@ class AsyncFuturesResource(AsyncAPIResource):
         Args:
           request: The future retrieve request containing request_id and optional model_id
 
-          request_id: (Deprecated, use request instead) The ID of the request to retrieve
-
-          model_id: (Deprecated, use request instead) Optional model ID
-
           extra_headers: Send extra headers
 
           extra_query: Add additional query parameters to the request

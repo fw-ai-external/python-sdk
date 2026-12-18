@@ -897,6 +897,64 @@ def test_v2_trainer_routes_every_call_by_header(connect):
     assert trainer.v1_calls == []
 
 
+@pytest.mark.parametrize("v2", [False, True])
+def test_queue_snapshot_logs_every_pending_poll(
+    connect: Callable[[Callable[[httpx.Request], httpx.Response]], FiretitanServiceClient],
+    caplog: pytest.LogCaptureFixture,
+    v2: bool,
+) -> None:
+    snapshots = [
+        None,
+        {"running": False, "estimated_wait_seconds": 20},
+        {"running": False, "estimated_wait_seconds": 20},
+        {"running": False, "estimated_wait_seconds": 0},
+        {"running": False},
+        {"running": True},
+    ]
+
+    def futures(operation: str, _body: bytes) -> list[pb.FutureResponse]:
+        if operation != "forward_backward":
+            return []
+        outcomes = [
+            pb.FutureResponse(
+                pending=pb.FuturePending(queue_snapshot=pb.FutureQueueSnapshot(**snapshot) if snapshot else None)
+            )
+            for snapshot in snapshots
+        ]
+        done = pb.FutureResponse()
+        done.training.outputs.add().tensors["logprobs"].CopyFrom(
+            pb.Tensor(dtype=pb.DTYPE_FLOAT32, data=np.float32([-1.0]).tobytes())
+        )
+        return [*outcomes, done]
+
+    legacy = FakePythonTrainer()
+    pending_polls = iter(snapshots)
+    exhausted = object()
+
+    def v1_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/api/v1/retrieve_future") and json.loads(request.content)["request_id"] == "fb":
+            snapshot = next(pending_polls, exhausted)
+            if snapshot is not exhausted:
+                answer: dict[str, Any] = {"type": "try_again", "request_id": "fb", "queue_state": "active"}
+                if snapshot is not None:
+                    answer["queue_snapshot"] = snapshot
+                return httpx.Response(200, json=answer)
+        return legacy(request)
+
+    service = connect(FakeV2Trainer(futures=futures) if v2 else v1_handler)
+    client = service.create_training_client("test/model")
+    with caplog.at_level(logging.INFO, logger="fireworks.training.sdk.progress"):
+        client.forward_backward([_fb_datum([1])], "cross_entropy").result(timeout=10)
+    messages = [r.message.split(": ", 1)[1] for r in caplog.records if r.name == "fireworks.training.sdk.progress"]
+    assert messages == [
+        "Queued: estimated start in ~20s",
+        "Queued: estimated start in ~20s",
+        "Queued: estimated start in ~0s",
+        "Queued",
+        "Running",
+    ]
+
+
 def test_v2_future_pending_metadata_then_result(connect, caplog):
     def futures(operation, body):
         if operation != "forward_backward":

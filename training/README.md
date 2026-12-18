@@ -65,6 +65,16 @@ main(cfg)
 
 For runnable recipes (GRPO, DPO, SFT, etc.), see the [Training Cookbook](https://github.com/fw-ai-external/cookbook/blob/main/training/README.md).
 
+## Watching serverless training progress
+
+On supported serverless multi-LoRA trainers, the SDK logs queue status whenever
+a pending poll includes it: `Queued: estimated start in ~20s` when there is an
+estimate, `Queued` when there isn't, or `Running` after dispatch. Estimates can
+change as the trainer schedules and batches requests. This is not a waitlist
+for creating a model when all LoRA slots are full.
+
+To see these messages, enable INFO logging for `fireworks.training.sdk.progress`.
+
 ## Tokenizing training inputs
 
 Configure `tokenizer_model` with the tokenizer for the trainer's base model
