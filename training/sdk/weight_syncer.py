@@ -250,7 +250,6 @@ class WeightSyncer:
         """
         if self._deployment_checked:
             return
-        self._deployment_checked = True
 
         self.wait_for_hotload_ready()
         current = self.check_deployment_state()
@@ -264,6 +263,7 @@ class WeightSyncer:
                 current,
             )
             self.base_identity = None
+        self._deployment_checked = True
 
     def _next_checkpoint_type(self) -> str:
         """Return 'delta' if a base has been saved, else first_checkpoint_type.
