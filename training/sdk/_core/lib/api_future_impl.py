@@ -43,8 +43,8 @@ from fireworks.training.sdk._wire import codec as wire_codec, transport as wire,
 from fireworks.training.sdk._core.proto.response_conv import PROTO_SUPPORTED_TYPES, deserialize_proto_response
 
 logger = logging.getLogger(__name__)
-# What a pending poll tells the user (I/O progress, a cold checkpoint load). Not this module's logger, which the SDK
-# sets to ERROR on import (_rest_client) to keep retry noise quiet.
+# A pending poll can report queue status, I/O progress, or a cold checkpoint load.
+# The SDK sets this module's own logger to ERROR to keep retry noise quiet.
 pending_logger = logging.getLogger("fireworks.training.sdk.progress")
 
 T = TypeVar("T")
@@ -119,9 +119,34 @@ class _SuccessJson:
 
 
 @dataclass
+class _QueueSnapshot:
+    running: bool
+    estimated_wait_seconds: float | None = None
+
+    @classmethod
+    def from_json(cls, snapshot: Any) -> _QueueSnapshot | None:
+        if not isinstance(snapshot, dict):
+            return None
+        if snapshot.get("running") is True:
+            return cls(running=True)
+        if snapshot.get("running") is not False:
+            return None
+        eta = snapshot.get("estimated_wait_seconds")
+        return cls(running=False, estimated_wait_seconds=eta if type(eta) in (int, float) else None)
+
+    def message(self) -> str:
+        if self.running:
+            return "Running"
+        if self.estimated_wait_seconds is not None:
+            return f"Queued: estimated start in ~{self.estimated_wait_seconds:.0f}s"
+        return "Queued"
+
+
+@dataclass
 class _TryAgain:
     queue_state: QueueState
     queue_state_reason: str | None = None
+    queue_snapshot: _QueueSnapshot | None = None
 
 
 @dataclass
@@ -575,6 +600,7 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
             return _TryAgain(
                 queue_state=_rest_queue_state_to_enum(queue_state),
                 queue_state_reason=result_dict.get("queue_state_reason"),
+                queue_snapshot=_QueueSnapshot.from_json(result_dict.get("queue_snapshot")),
             )
         if result_dict.get("status") == "complete_metadata":
             return _MetadataOnly(payload_size=result_dict.get("response_payload_size") or 0)
@@ -650,11 +676,21 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
                 self._log_progress(pending.progress)
             elif pending.checkpoint_loading:
                 self._log_checkpoint_loading(pending.message)
-            if pending.checkpoint_loading:
-                return _TryAgain(queue_state=QueueState.ACTIVE)
-            if pending.message:
-                return _TryAgain(queue_state=QueueState.UNKNOWN, queue_state_reason=pending.message)
-            return _TryAgain(queue_state=QueueState.ACTIVE)
+            queue_snapshot = None
+            if pending.HasField("queue_snapshot"):
+                snapshot = pending.queue_snapshot
+                queue_snapshot = _QueueSnapshot(
+                    running=snapshot.running,
+                    estimated_wait_seconds=(
+                        snapshot.estimated_wait_seconds if snapshot.HasField("estimated_wait_seconds") else None
+                    ),
+                )
+            reason = None if pending.checkpoint_loading else pending.message or None
+            return _TryAgain(
+                queue_state=QueueState.UNKNOWN if reason else QueueState.ACTIVE,
+                queue_state_reason=reason,
+                queue_snapshot=queue_snapshot,
+            )
         if future_state == "metadata":
             return _MetadataOnly(payload_size=response.metadata.response_payload_size)
         wire.check_future_operation(future.operation, response, response_headers)
@@ -719,6 +755,10 @@ class _APIFuture(APIFuture[T]):  # pyright: ignore[reportUnusedClass]
         state.connection_error_retries = 0
 
         if isinstance(outcome, _TryAgain):
+            if outcome.queue_snapshot is not None:
+                pending_logger.info(
+                    "%s %s: %s", self.request_type, self._pending_log_name, outcome.queue_snapshot.message()
+                )
             # Skip notification when the server didn't supply a queue_state:
             # UNKNOWN with no reason means there's nothing observer-worthy.
             if self._queue_state_observer is not None and (

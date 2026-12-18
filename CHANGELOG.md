@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.46 (2026-12-18)
+
+Full Changelog: [v1.2.45...v1.2.46](https://github.com/fw-ai-external/python-sdk/compare/v1.2.45...v1.2.46)
+
+### Features
+* **training-sdk:** log the estimated time until start when available on each pending poll for accepted serverless multi-LoRA operations, then report when the operation is running.
+* **training-sdk:** recognize DeepSeek V4.1 Flash (`1017` and `1214`) model names in code-free tokenizer identity checks (`trust_remote_code=False`).
+
 ## 1.2.45 (2026-12-14)
 
 Full Changelog: [v1.2.44...v1.2.45](https://github.com/fw-ai-external/python-sdk/compare/v1.2.44...v1.2.45)
