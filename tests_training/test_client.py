@@ -324,7 +324,8 @@ class TestForwardBackward:
             metrics={"loss:sum": 3.0},
         )
         mock_forward_backward.return_value = future
-        datum = MagicMock()
+        datum = MagicMock(spec=types.Datum)
+        datum.advantage = None
         datum.model_input = types.ModelInput.from_ints([1])
         datum.loss_fn_inputs = {
             "weights": weights,
@@ -346,7 +347,8 @@ class TestForwardBackward:
             metrics={"loss:sum": 1.0},
         )
         mock_forward_backward.return_value = future
-        datum = MagicMock()
+        datum = MagicMock(spec=types.Datum)
+        datum.advantage = None
         datum.model_input = types.ModelInput.from_ints([1])
         datum.loss_fn_inputs = {
             "target_tokens": types.TensorData(data=[10, 11, 12], dtype="int64", shape=[3]),
@@ -3257,7 +3259,8 @@ class TestTrainingClientSamplingHelpers:
             metrics={"loss:sum": 1.0, "response_tokens": 7.0},
         )
         mock_forward_backward.return_value = future
-        datum = MagicMock()
+        datum = MagicMock(spec=types.Datum)
+        datum.advantage = None
         datum.model_input = types.ModelInput.from_ints([1])
         datum.loss_fn_inputs = {}
 

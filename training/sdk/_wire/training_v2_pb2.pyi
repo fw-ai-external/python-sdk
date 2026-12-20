@@ -135,7 +135,7 @@ class References(_message.Message):
     ) -> None: ...
 
 class Datum(_message.Message):
-    __slots__ = ("chunks", "loss_fn_inputs", "routing", "sampling_mask", "sample_extra")
+    __slots__ = ("chunks", "loss_fn_inputs", "routing", "sampling_mask", "sample_extra", "rollout_tokens", "advantage")
     class LossFnInputsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -149,11 +149,15 @@ class Datum(_message.Message):
     ROUTING_FIELD_NUMBER: _ClassVar[int]
     SAMPLING_MASK_FIELD_NUMBER: _ClassVar[int]
     SAMPLE_EXTRA_FIELD_NUMBER: _ClassVar[int]
+    ROLLOUT_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    ADVANTAGE_FIELD_NUMBER: _ClassVar[int]
     chunks: _containers.RepeatedCompositeFieldContainer[Chunk]
     loss_fn_inputs: _containers.MessageMap[str, Tensor]
     routing: References
     sampling_mask: References
     sample_extra: References
+    rollout_tokens: References
+    advantage: float
     def __init__(
         self,
         chunks: _Optional[_Iterable[_Union[Chunk, _Mapping]]] = ...,
@@ -161,6 +165,8 @@ class Datum(_message.Message):
         routing: _Optional[_Union[References, _Mapping]] = ...,
         sampling_mask: _Optional[_Union[References, _Mapping]] = ...,
         sample_extra: _Optional[_Union[References, _Mapping]] = ...,
+        rollout_tokens: _Optional[_Union[References, _Mapping]] = ...,
+        advantage: _Optional[float] = ...,
     ) -> None: ...
 
 class ConfigValue(_message.Message):
@@ -482,6 +488,7 @@ class CreateModelResult(_message.Message):
         "supports_rdma_weight_sync",
         "rdma_weight_sync_enabled",
         "loss_capabilities",
+        "supports_rollout_tokens_references",
     )
     MODEL_ID_FIELD_NUMBER: _ClassVar[int]
     R3_STORE_ID_FIELD_NUMBER: _ClassVar[int]
@@ -489,12 +496,14 @@ class CreateModelResult(_message.Message):
     SUPPORTS_RDMA_WEIGHT_SYNC_FIELD_NUMBER: _ClassVar[int]
     RDMA_WEIGHT_SYNC_ENABLED_FIELD_NUMBER: _ClassVar[int]
     LOSS_CAPABILITIES_FIELD_NUMBER: _ClassVar[int]
+    SUPPORTS_ROLLOUT_TOKENS_REFERENCES_FIELD_NUMBER: _ClassVar[int]
     model_id: str
     r3_store_id: str
     supports_router_replay: bool
     supports_rdma_weight_sync: bool
     rdma_weight_sync_enabled: bool
     loss_capabilities: LossCapabilities
+    supports_rollout_tokens_references: bool
     def __init__(
         self,
         model_id: _Optional[str] = ...,
@@ -503,6 +512,7 @@ class CreateModelResult(_message.Message):
         supports_rdma_weight_sync: bool = ...,
         rdma_weight_sync_enabled: bool = ...,
         loss_capabilities: _Optional[_Union[LossCapabilities, _Mapping]] = ...,
+        supports_rollout_tokens_references: bool = ...,
     ) -> None: ...
 
 class GetInfoRequest(_message.Message):
@@ -519,6 +529,7 @@ class GetInfoResponse(_message.Message):
         "lora_rank",
         "supports_router_replay",
         "loss_capabilities",
+        "supports_rollout_tokens_references",
     )
     MODEL_ID_FIELD_NUMBER: _ClassVar[int]
     MODEL_NAME_FIELD_NUMBER: _ClassVar[int]
@@ -528,6 +539,7 @@ class GetInfoResponse(_message.Message):
     LORA_RANK_FIELD_NUMBER: _ClassVar[int]
     SUPPORTS_ROUTER_REPLAY_FIELD_NUMBER: _ClassVar[int]
     LOSS_CAPABILITIES_FIELD_NUMBER: _ClassVar[int]
+    SUPPORTS_ROLLOUT_TOKENS_REFERENCES_FIELD_NUMBER: _ClassVar[int]
     model_id: str
     model_name: str
     architecture: str
@@ -536,6 +548,7 @@ class GetInfoResponse(_message.Message):
     lora_rank: int
     supports_router_replay: bool
     loss_capabilities: LossCapabilities
+    supports_rollout_tokens_references: bool
     def __init__(
         self,
         model_id: _Optional[str] = ...,
@@ -546,6 +559,7 @@ class GetInfoResponse(_message.Message):
         lora_rank: _Optional[int] = ...,
         supports_router_replay: bool = ...,
         loss_capabilities: _Optional[_Union[LossCapabilities, _Mapping]] = ...,
+        supports_rollout_tokens_references: bool = ...,
     ) -> None: ...
 
 class UnloadModelRequest(_message.Message):

@@ -358,6 +358,11 @@ class TrainingClient(TelemetryProvider):
         print(f"Loss: {result.loss}")
         ```
         """
+        wire_codec.check_rollout_wire_support(
+            data,
+            wire=self.wire,
+            supports_rollout_tokens_references=getattr(self, "supports_rollout_tokens_references", False),
+        )
         if self.wire == "v2":
             wire_codec.check_training_data(data)
         requests = self._chunked_requests(data)
@@ -464,6 +469,11 @@ class TrainingClient(TelemetryProvider):
         loss_fn_config: Dict[str, float] | None,
     ) -> APIFuture[types.ForwardBackwardOutput]:
         """Submit ordered forward/backward chunks, optionally in parallel."""
+        wire_codec.check_rollout_wire_support(
+            data,
+            wire=self.wire,
+            supports_rollout_tokens_references=getattr(self, "supports_rollout_tokens_references", False),
+        )
         if self.wire == "v2":
             wire_codec.check_training_data(data)
         requests = self._chunked_requests(data)

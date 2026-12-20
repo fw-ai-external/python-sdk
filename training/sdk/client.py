@@ -62,7 +62,11 @@ if TYPE_CHECKING:
     from fireworks.lib.workload_identity import WorkloadIdentity, WorkloadIdentityAuth
 from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
 from fireworks.training.sdk._comms import Comms, comms_context
-from fireworks.training.sdk.routing import RoutingReferences, RoutingMatrixFormat
+from fireworks.training.sdk.routing import (
+    RoutingReferences,
+    RoutingMatrixFormat,
+    validate_rollout_tokens_references,
+)
 from fireworks.training.sdk.decision import SamplerCheckpointMetadata
 from fireworks.training.sdk._constants import (
     CLEANUP_DEPLOYMENT_ON_CLOSE_DELETE,
@@ -168,6 +172,7 @@ class _CreateModelResponse(types.CreateModelResponse):
     supports_topk_score_centering: bool | None = None
     supports_policy_importance_sampling: bool | None = None
     supports_policy_diagnostics: bool | None = None
+    supports_rollout_tokens_references: bool | None = None
     supports_rdma_weight_sync: bool = False
     rdma_weight_sync_enabled: bool | None = None
     model_config = {"protected_namespaces": ()}
@@ -193,6 +198,7 @@ class _CreateModelResponse(types.CreateModelResponse):
         "supports_topk_score_centering",
         "supports_policy_importance_sampling",
         "supports_policy_diagnostics",
+        "supports_rollout_tokens_references",
         mode="before",
     )
     @classmethod
@@ -1191,6 +1197,7 @@ def _create_base_only_training_client(
         supports_topk_score_centering=getattr(response, "supports_topk_score_centering", None),
         supports_policy_importance_sampling=getattr(response, "supports_policy_importance_sampling", None),
         supports_policy_diagnostics=getattr(response, "supports_policy_diagnostics", None),
+        supports_rollout_tokens_references=getattr(response, "supports_rollout_tokens_references", None),
     )
     training_client._wire_state = wire_state
     return training_client
@@ -1503,7 +1510,12 @@ def _routing_matrices_wire_bytes(model_input: types.ModelInput) -> int:
 def _sampling_references_wire_bytes(model_input: types.ModelInput) -> int:
     return sum(
         len(json.dumps({field: references}, separators=(",", ":")).encode())
-        for field in ("top_sampling_references", "sampling_mask_references", "sample_extra_references")
+        for field in (
+            "top_sampling_references",
+            "sampling_mask_references",
+            "sample_extra_references",
+            "rollout_tokens_references",
+        )
         if (references := getattr(model_input, field, None)) is not None
     )
 
@@ -1618,6 +1630,7 @@ class FiretitanTrainingClient(TrainingClient):
         supports_topk_score_centering: bool | None = None,
         supports_policy_importance_sampling: bool | None = None,
         supports_policy_diagnostics: bool | None = None,
+        supports_rollout_tokens_references: bool | None = None,
         supports_rdma_weight_sync: bool = False,
         rdma_weight_sync_enabled: bool | None = None,
     ):
@@ -1640,6 +1653,7 @@ class FiretitanTrainingClient(TrainingClient):
         self.supports_topk_score_centering = supports_topk_score_centering is True
         self.supports_policy_importance_sampling = supports_policy_importance_sampling is True
         self.supports_policy_diagnostics = supports_policy_diagnostics is True
+        self.supports_rollout_tokens_references = supports_rollout_tokens_references is True
         self._trainer_supports_rdma_weight_sync = supports_rdma_weight_sync is True
         self._trainer_rdma_weight_sync_enabled = rdma_weight_sync_enabled
         super().__init__(holder=holder, model_seq_id=model_seq_id, model_id=model_id)
@@ -2098,6 +2112,11 @@ class FiretitanTrainingClient(TrainingClient):
         """Reject inputs the trainer's wire cannot carry. Call before reserving a sequence ID: a reserved
         ID that is never sent fails every later call on this model. ``loss_fn`` is not checked here (the
         trainer knows which losses it serves); callers that reserve their own IDs pass it all the same."""
+        wire_codec.check_rollout_wire_support(
+            data,
+            wire=self.wire,
+            supports_rollout_tokens_references=getattr(self, "supports_rollout_tokens_references", False),
+        )
         if self.wire == "v2":
             wire_codec.check_training_data(data)
             wire_codec.check_loss_fn_config(loss_fn_config)
@@ -2734,6 +2753,15 @@ class FiretitanTrainingClient(TrainingClient):
             model_input = datum.model_input
             if getattr(model_input, "routing_matrices", None) is not None:
                 raise ValueError("Inline routing matrices are unsupported; use shared-storage references")
+            rollout_raw = getattr(model_input, "rollout_tokens_references", None)
+            if rollout_raw is not None:
+                if not self.r3_store_id:
+                    raise ValueError("rollout_tokens_references require trainer shared storage")
+                validate_rollout_tokens_references(
+                    rollout_raw,
+                    has_chunks=bool(model_input.chunks),
+                    store_id=self.r3_store_id,
+                )
             for field in (
                 "routing_references",
                 "top_sampling_references",
@@ -4682,9 +4710,7 @@ class FiretitanServiceClient(ServiceClient):
                     optimizer=optimizer,
                 )
                 with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                    return await wire.submit(
-                        client, "create_model", request, session_id=session_id, **run_tier_kwargs
-                    )
+                    return await wire.submit(client, "create_model", request, session_id=session_id, **run_tier_kwargs)
 
             future = await wire_state.negotiate(v1, v2)
             return await _APIFuture(
@@ -4727,6 +4753,7 @@ class FiretitanServiceClient(ServiceClient):
             supports_topk_score_centering=getattr(response, "supports_topk_score_centering", None),
             supports_policy_importance_sampling=getattr(response, "supports_policy_importance_sampling", None),
             supports_policy_diagnostics=getattr(response, "supports_policy_diagnostics", None),
+            supports_rollout_tokens_references=getattr(response, "supports_rollout_tokens_references", None),
             supports_rdma_weight_sync=response.supports_rdma_weight_sync,
             rdma_weight_sync_enabled=response.rdma_weight_sync_enabled,
         )

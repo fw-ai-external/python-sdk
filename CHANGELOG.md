@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.47 (2026-12-20)
+
+Full Changelog: [v1.2.46...v1.2.47](https://github.com/fw-ai-external/python-sdk/compare/v1.2.46...v1.2.47)
+
+### Features
+* **training-sdk:** support shared-storage `rollout_tokens_references` on `ModelInput` (`ModelInput.from_rollout_tokens`) and optional scalar `advantage` on `Datum` over Training API v2.
+
 ## 1.2.46 (2026-12-18)
 
 Full Changelog: [v1.2.45...v1.2.46](https://github.com/fw-ai-external/python-sdk/compare/v1.2.45...v1.2.46)

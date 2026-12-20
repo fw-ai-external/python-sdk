@@ -134,6 +134,7 @@ def _to_pydantic_datum(d: Datum) -> _PydanticDatum:
     return _PydanticDatum.model_construct(
         model_input=model_input,
         loss_fn_inputs={k: _to_pydantic_tensor_data(v) for k, v in d.loss_fn_inputs.items()},
+        advantage=getattr(d, "advantage", None),
     )
 
 
