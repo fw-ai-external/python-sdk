@@ -122,6 +122,8 @@ message Datum {
   References routing = 3;        // R3 expert routing, parquet_v1
   References sampling_mask = 5;  // sampling-support masks
   References sample_extra = 6;   // Monte Carlo score-centering draws, parquet_v1
+  References rollout_tokens = 7; // sampler-dumped tokens, logprobs and response flags, parquet_v1
+  optional float advantage = 8;  // scalar advantage broadcast over active rollout response tokens
   reserved 4;                    // retired top-K score centering
   reserved "top_sampling";
 }
@@ -280,6 +282,7 @@ message CreateModelResult {
   bool supports_rdma_weight_sync = 4;
   bool rdma_weight_sync_enabled = 5;
   LossCapabilities loss_capabilities = 6;
+  bool supports_rollout_tokens_references = 7;
 }
 
 // POST /api/v2/get_info. Answers directly, not as a future.
@@ -294,6 +297,7 @@ message GetInfoResponse {
   optional int64 lora_rank = 6;
   bool supports_router_replay = 7;
   LossCapabilities loss_capabilities = 8;
+  bool supports_rollout_tokens_references = 9;
 }
 
 // POST /api/v2/unload_model. Submits a future.

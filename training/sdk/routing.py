@@ -182,6 +182,32 @@ def sample_extra_model_input_kwargs(value, length: int) -> dict:
     return {"sample_extra_references": references.to_dict()}
 
 
+def validate_rollout_tokens_references(
+    value,
+    *,
+    has_chunks: bool = False,
+    store_id: str | None = None,
+) -> RoutingReferences:
+    """Validate shared-storage ``rollout_tokens_references`` and return a normalized ``RoutingReferences``."""
+    if has_chunks:
+        raise ValueError("rollout_tokens_references and model_input.chunks are mutually exclusive")
+    references = value if isinstance(value, RoutingReferences) else RoutingReferences.from_dict(value)
+    if len(references) < 2:
+        raise ValueError("rollout_tokens_references must contain at least 2 tokens")
+    if routing_has_gaps(references):
+        raise ValueError("rollout_tokens_references cannot contain gap spans")
+    if store_id is not None and any(file.get("store_id") != store_id for file in references.files):
+        raise ValueError("rollout_tokens_references belong to a different shared storage domain")
+    return references
+
+
+def rollout_tokens_model_input_kwargs(value) -> dict:
+    """ModelInput fields for Parquet rollout_tokens references over ``L >= 2`` trajectory tokens."""
+    if value is None:
+        return {"rollout_tokens_references": None}
+    return {"rollout_tokens_references": validate_rollout_tokens_references(value).to_dict()}
+
+
 def routing_has_gaps(value: RoutingReferences) -> bool:
     return any(span.get("file_index") is None for span in value.spans)
 

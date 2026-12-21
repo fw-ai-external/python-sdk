@@ -19,7 +19,7 @@ from pydantic import TypeAdapter
 
 from fireworks.training.sdk import types
 from fireworks.training.sdk._wire import training_v2_pb2 as pb
-from fireworks.training.sdk.routing import RoutingReferences
+from fireworks.training.sdk.routing import RoutingReferences, validate_rollout_tokens_references
 from fireworks.training.sdk.decision import SamplerCheckpointMetadata
 
 __all__ = [
@@ -72,6 +72,31 @@ class V2UnsupportedError(ValueError):
     """The request uses something Training API v2 cannot express."""
 
 
+def check_rollout_wire_support(
+    data: Sequence[types.Datum],
+    *,
+    wire: str,
+    supports_rollout_tokens_references: bool,
+) -> None:
+    """Reject rollout_tokens_references and scalar Datum.advantage on unsupported wires/trainers."""
+    has_rollout_refs = any(getattr(datum.model_input, "rollout_tokens_references", None) is not None for datum in data)
+    has_scalar_advantage = any(getattr(datum, "advantage", None) is not None for datum in data)
+    if not has_rollout_refs and not has_scalar_advantage:
+        return
+    if wire != "v2":
+        raise ValueError("rollout_tokens_references and scalar Datum.advantage require Training API v2")
+    if not supports_rollout_tokens_references:
+        if has_rollout_refs:
+            raise ValueError(
+                "Trainer does not advertise rollout_tokens_references support; "
+                "enable rollout references on the trainer or pass inline tokens"
+            )
+        raise ValueError(
+            "Trainer does not advertise rollout_tokens_references support (required for scalar Datum.advantage); "
+            "pass per-token loss_fn_inputs['advantages'] instead"
+        )
+
+
 def check_training_data(data: Sequence[types.Datum]) -> None:
     """Reject datums v2 cannot carry before a sequence ID is reserved: a reserved ID that is never sent fails every
     later call on the model."""
@@ -79,6 +104,15 @@ def check_training_data(data: Sequence[types.Datum]) -> None:
         model_input = datum.model_input
         if getattr(model_input, "top_sampling_references", None) is not None:
             raise V2UnsupportedError("top_sampling_references are not supported by this trainer")
+        rollout_refs = getattr(model_input, "rollout_tokens_references", None)
+        if rollout_refs is not None:
+            validate_rollout_tokens_references(rollout_refs, has_chunks=bool(model_input.chunks))
+        advantage = getattr(datum, "advantage", None)
+        if advantage is not None:
+            if isinstance(advantage, bool) or not isinstance(advantage, (int, float, np.floating, np.integer)):
+                raise TypeError(f"Datum.advantage must be a float, got {type(advantage).__name__}")
+            if "advantages" in datum.loss_fn_inputs:
+                raise ValueError("Datum cannot specify both scalar advantage and loss_fn_inputs['advantages']")
         for chunk in model_input.chunks:
             if not isinstance(chunk, _SUPPORTED_CHUNKS):
                 raise _unsupported_chunk(chunk)
@@ -121,6 +155,9 @@ def check_finite_inputs(data: Sequence[types.Datum]) -> None:
     for datum in data:
         for tensor in datum.loss_fn_inputs.values():
             _refuse_nonfinite_tensor_as_v1(tensor)
+        advantage = getattr(datum, "advantage", None)
+        if advantage is not None:
+            _refuse_nonfinite_as_v1(float(advantage))
 
 
 _DIMUON_FLOAT_FIELDS = ("learning_rate", "beta1", "grad_clip_norm")
@@ -243,6 +280,13 @@ def _encode_datum(datum: types.Datum, out: pb.Datum) -> None:
         _encode_references(model_input.sampling_mask_references, out.sampling_mask, field="sampling_mask_references")
     if model_input.sample_extra_references is not None:
         _encode_references(model_input.sample_extra_references, out.sample_extra, field="sample_extra_references")
+    rollout_refs = getattr(model_input, "rollout_tokens_references", None)
+    if rollout_refs is not None:
+        _encode_references(rollout_refs, out.rollout_tokens, field="rollout_tokens_references")
+    advantage = getattr(datum, "advantage", None)
+    if advantage is not None:
+        _refuse_nonfinite_as_v1(float(advantage))
+        out.advantage = float(advantage)
 
 
 def _encode_config_value(key: str, value: Any, out: pb.ConfigValue) -> None:
@@ -619,6 +663,7 @@ def _create_model_payload(result: pb.CreateModelResult, headers: Mapping[str, st
         "supports_router_replay": result.supports_router_replay,
         "supports_rdma_weight_sync": result.supports_rdma_weight_sync,
         "rdma_weight_sync_enabled": result.rdma_weight_sync_enabled,
+        "supports_rollout_tokens_references": result.supports_rollout_tokens_references,
     }
     capabilities = result.loss_capabilities
     for field in (

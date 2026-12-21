@@ -39,6 +39,7 @@ _SPARSE_ELIGIBLE_KEYS = {"target_tokens", "weights"}
 class Datum:
     model_input: ModelInput
     loss_fn_inputs: LossFnInputs = field(default_factory=dict)
+    advantage: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_input, ModelInput):
@@ -53,6 +54,14 @@ class Datum:
         for key, value in self.loss_fn_inputs.items():
             coerced[key] = _maybe_convert_array(key, value)
         object.__setattr__(self, "loss_fn_inputs", coerced)
+        if self.advantage is not None:
+            if isinstance(self.advantage, bool) or not isinstance(
+                self.advantage, (int, float, np.floating, np.integer)
+            ):
+                raise TypeError(f"Datum.advantage must be a float, got {type(self.advantage).__name__}")
+            object.__setattr__(self, "advantage", float(self.advantage))
+            if "advantages" in coerced:
+                raise ValueError("Datum cannot specify both scalar advantage and loss_fn_inputs['advantages']")
 
 
 def _maybe_convert_array(key: str, value: Union[TensorData, "torch.Tensor", np.ndarray, list]) -> TensorData:

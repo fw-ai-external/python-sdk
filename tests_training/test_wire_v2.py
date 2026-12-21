@@ -260,6 +260,42 @@ def test_top_sampling_references_are_rejected_on_v2():
         codec.check_training_data([datum])
 
 
+def test_datum_wire_bindings_expose_rollout_tokens_and_advantage():
+    fields = pb.Datum.DESCRIPTOR.fields_by_name
+    assert fields["rollout_tokens"].number == 7
+    assert fields["rollout_tokens"].message_type is pb.References.DESCRIPTOR
+    assert fields["advantage"].number == 8
+    assert fields["advantage"].has_presence
+
+    datum = pb.Datum(
+        rollout_tokens=pb.References(
+            length=6,
+            files=[
+                pb.StorageFile(
+                    store_id="store-a",
+                    file_id="00000000-0000-0000-0000-000000000002",
+                    format="parquet_v1",
+                    row_count=6,
+                    expires_at=9999999999,
+                )
+            ],
+            spans=[pb.StorageSpan(file_index=0, file_row_start=0, input_token_start=0, count=6)],
+        ),
+        advantage=1.25,
+    )
+    decoded = pb.Datum.FromString(datum.SerializeToString())
+    assert decoded.HasField("rollout_tokens")
+    assert decoded.rollout_tokens.length == 6
+    assert decoded.rollout_tokens.files[0].store_id == "store-a"
+    assert decoded.rollout_tokens.spans[0].count == 6
+    assert decoded.HasField("advantage")
+    assert decoded.advantage == pytest.approx(1.25)
+
+    empty = pb.Datum.FromString(pb.Datum().SerializeToString())
+    assert not empty.HasField("rollout_tokens")
+    assert not empty.HasField("advantage")
+
+
 def test_create_model_and_optimizer_requests():
     create = codec.encode_create_model(
         model_seq_id=2,
@@ -673,11 +709,17 @@ def test_rollback_after_v2_falls_back_to_v1():
 class FakeV2Trainer:
     """A v2 engine that decodes every request with the generated messages."""
 
-    def __init__(self, *, futures: Callable[[str, Any], list[pb.FutureResponse]] | None = None):
+    def __init__(
+        self,
+        *,
+        futures: Callable[[str, Any], list[pb.FutureResponse]] | None = None,
+        supports_rollout_tokens_references: bool = False,
+    ):
         self.calls: list[tuple[str, dict[str, str], Any]] = []
         self.pending: dict[str, tuple[str, list[pb.FutureResponse]]] = {}
         self.retrievals: list[tuple[str, bool]] = []
         self._futures = futures
+        self.supports_rollout_tokens_references = supports_rollout_tokens_references
         self.models = 0
         self.v1_calls: list[str] = []
         self.fail: dict[str, httpx.Response] = {}
@@ -743,11 +785,17 @@ class FakeV2Trainer:
             self.models += 1
             response.create_model.model_id = f"model-{self.models}"
             response.create_model.r3_store_id = "store-a"
+            response.create_model.supports_rollout_tokens_references = self.supports_rollout_tokens_references
             response.create_model.loss_capabilities.supports_reinforce = True
         elif operation in ("forward", "forward_backward"):
             request = pb.TrainingRequest.FromString(body)
             for datum in request.data:
-                tokens = np.frombuffer(datum.chunks[0].text.tokens, dtype="<i4")
+                if datum.chunks:
+                    tokens = np.frombuffer(datum.chunks[0].text.tokens, dtype="<i4")
+                elif datum.HasField("rollout_tokens"):
+                    tokens = np.arange(1, datum.rollout_tokens.length, dtype="<i4")
+                else:
+                    tokens = np.asarray([], dtype="<i4")
                 out = response.training.outputs.add()
                 out.tensors["logprobs"].CopyFrom(
                     pb.Tensor(dtype=pb.DTYPE_FLOAT32, data=(-tokens.astype("<f4")).tobytes())
@@ -1684,3 +1732,190 @@ def test_the_sdk_creates_and_steps_adamw_models_only(connect):
     step = pb.OptimStepRequest.FromString(next(body for op, _, body in trainer.calls if op == "optim_step"))
     assert create.optimizer == ""
     assert step.HasField("adam_params") and not step.HasField("optimizer_params")
+
+
+def _rollout_refs(length: int = 5, store_id: str = "r3-store") -> dict:
+    return {
+        "length": length,
+        "files": [
+            {
+                "store_id": store_id,
+                "file_id": "00000000-0000-0000-0000-000000000001",
+                "format": "parquet_v1",
+                "row_count": length,
+                "expires_at": 1_900_000_000,
+            }
+        ],
+        "spans": [
+            {
+                "file_index": 0,
+                "file_row_start": 0,
+                "input_token_start": 0,
+                "count": length,
+            }
+        ],
+    }
+
+
+def test_datum_rollout_tokens_and_scalar_advantage_encode_on_v2():
+    rollout = _rollout_refs(length=5)
+    side = _rollout_refs(length=4)
+    model_input = types.ModelInput.from_rollout_tokens(
+        rollout,
+        routing_matrices=side,
+        sampling_mask_references=side,
+        sample_extra_references=side,
+    )
+    assert model_input.chunks == []
+    assert model_input.length == 4
+    datum = types.Datum(model_input=model_input, loss_fn_inputs={}, advantage=0.0)
+    req = codec.encode_training_request(seq_id=3, data=[datum], loss_fn="reinforce", loss_fn_config=None)
+    parsed = pb.TrainingRequest.FromString(req.SerializeToString())
+    assert parsed.seq_id == 3
+    assert len(parsed.data) == 1
+    assert len(parsed.data[0].chunks) == 0
+    assert parsed.data[0].rollout_tokens.length == 5
+    assert parsed.data[0].rollout_tokens.files[0].store_id == "r3-store"
+    assert parsed.data[0].routing.length == 4
+    assert parsed.data[0].sampling_mask.length == 4
+    assert parsed.data[0].sample_extra.length == 4
+    assert parsed.data[0].HasField("advantage")
+    assert parsed.data[0].advantage == 0.0
+
+
+def test_datum_rollout_tokens_validation_rejects_bad_inputs():
+    rollout = _rollout_refs(length=5)
+    mixed = types.ModelInput(chunks=[types.EncodedTextChunk(tokens=[1, 2])], rollout_tokens_references=rollout)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        codec.check_training_data([types.Datum(model_input=mixed, loss_fn_inputs={})])
+
+    gap = {
+        "length": 4,
+        "files": rollout["files"],
+        "spans": [{"input_token_start": 0, "count": 4}],
+    }
+    with pytest.raises(ValueError, match="gap"):
+        types.ModelInput.from_rollout_tokens(gap)
+
+    with pytest.raises(ValueError, match="both scalar advantage"):
+        types.Datum(
+            model_input=types.ModelInput.from_rollout_tokens(rollout),
+            loss_fn_inputs={"advantages": types.TensorData.from_numpy(np.zeros(4, dtype=np.float32))},
+            advantage=1.0,
+        )
+
+    with pytest.raises(TypeError, match="Datum.advantage"):
+        types.Datum(model_input=types.ModelInput.from_rollout_tokens(rollout), advantage=True)  # type: ignore[arg-type]
+
+    nonfinite = types.Datum(model_input=types.ModelInput.from_rollout_tokens(rollout), advantage=float("nan"))
+    with pytest.raises(ValueError, match="JSON compliant"):
+        codec.check_finite_inputs([nonfinite])
+
+    rollout_input = types.ModelInput.from_rollout_tokens(rollout)
+    with pytest.raises(ValueError, match="rollout_tokens_references"):
+        rollout_input.to_ints()
+    assert types.ModelInput.empty().to_ints() == []
+
+    with pytest.raises(ValueError, match="at least 2 tokens"):
+        types.ModelInput.from_rollout_tokens(_rollout_refs(1))
+
+    with pytest.raises(ValueError, match="routing_matrices must cover every model input position"):
+        types.ModelInput.from_rollout_tokens(_rollout_refs(5), routing_matrices=_rollout_refs(2))
+
+    from fireworks.training.sdk._core.lib._pydantic_conv import to_pydantic_input
+
+    pydantic_fbi = to_pydantic_input(
+        types.ForwardBackwardInput(
+            data=[types.Datum(model_input=types.ModelInput.from_ints([1, 2]), loss_fn_inputs={}, advantage=1.25)],
+            loss_fn="importance_sampling",
+        )
+    )
+    assert pydantic_fbi.model_dump(mode="json")["data"][0]["advantage"] == pytest.approx(1.25)
+
+
+def test_training_client_rejects_rollout_tokens_without_trainer_capability_and_stays_usable(connect):
+    trainer = FakeV2Trainer(supports_rollout_tokens_references=False)
+    service = connect(trainer)
+    client = service.create_lora_training_client("test/model", rank=8)
+    assert client.supports_rollout_tokens_references is False
+
+    rollout_datum = types.Datum(
+        model_input=types.ModelInput.from_rollout_tokens(_rollout_refs(5, store_id="store-a")),
+        loss_fn_inputs={},
+        advantage=1.25,
+    )
+    with pytest.raises(ValueError, match="does not advertise rollout_tokens_references"):
+        client.forward_backward([rollout_datum], "importance_sampling")
+
+    # Inherited base TrainingClient v2 path must also enforce the capability check.
+    from fireworks.training.sdk._core.lib.public_interfaces.training_client import TrainingClient as CoreTrainingClient
+
+    with pytest.raises(ValueError, match="does not advertise rollout_tokens_references"):
+        CoreTrainingClient._run_fwd_bwd(client, [rollout_datum], "importance_sampling", None)
+
+    # Scalar Datum.advantage alone must name Datum.advantage in the capability error.
+    scalar_only_datum = types.Datum(
+        model_input=types.ModelInput.from_ints([1, 2, 3]),
+        loss_fn_inputs={},
+        advantage=0.5,
+    )
+    with pytest.raises(ValueError, match="Datum.advantage"):
+        client.forward_backward([scalar_only_datum], "importance_sampling")
+
+    # Ordinary inline training must remain usable and start at seq_id=1.
+    inline_datum = types.Datum(
+        model_input=types.ModelInput.from_ints([1, 2, 3]),
+        loss_fn_inputs={
+            "target_tokens": types.TensorData.from_numpy(np.array([2, 3, 4], dtype=np.int64)),
+            "weights": types.TensorData.from_numpy(np.array([1.0, 1.0, 1.0], dtype=np.float32)),
+        },
+    )
+    client.forward_backward([inline_datum], "cross_entropy").result(timeout=10)
+    fb_calls = [pb.TrainingRequest.FromString(body) for op, _, body in trainer.calls if op == "forward_backward"]
+    assert len(fb_calls) == 1
+    assert fb_calls[0].seq_id == 1
+
+
+def test_training_client_rollout_tokens_shares_seq_id_with_save_and_optim_step(connect):
+    trainer = FakeV2Trainer(supports_rollout_tokens_references=True)
+    service = connect(trainer)
+    client = service.create_lora_training_client("test/model", rank=8)
+    assert client.supports_rollout_tokens_references is True
+
+    # Bad input must fail before reserving a seq_id.
+    foreign = types.Datum(model_input=types.ModelInput.from_rollout_tokens(_rollout_refs(5, store_id="other-store")))
+    with pytest.raises(ValueError, match="different shared storage domain"):
+        client.forward_backward([foreign], "importance_sampling")
+    nonfinite = types.Datum(
+        model_input=types.ModelInput.from_rollout_tokens(_rollout_refs(5, store_id="store-a")),
+        loss_fn_inputs={},
+        advantage=float("nan"),
+    )
+    with pytest.raises(ValueError, match="JSON compliant"):
+        client.forward_backward([nonfinite], "importance_sampling")
+
+    client.save_state("ckpt-0").result(timeout=10)
+    datum = types.Datum(
+        model_input=types.ModelInput.from_rollout_tokens(_rollout_refs(5, store_id="store-a")),
+        loss_fn_inputs={},
+        advantage=1.25,
+    )
+    client.forward_backward([datum], "importance_sampling").result(timeout=10)
+    client.optim_step(types.AdamParams(learning_rate=1e-5)).result(timeout=10)
+
+    seq_ids = []
+    fb_req = None
+    for op, _, body in trainer.calls:
+        if op == "save_weights":
+            seq_ids.append((op, pb.SaveWeightsRequest.FromString(body).seq_id))
+        elif op == "forward_backward":
+            fb_req = pb.TrainingRequest.FromString(body)
+            seq_ids.append((op, fb_req.seq_id))
+        elif op == "optim_step":
+            seq_ids.append((op, pb.OptimStepRequest.FromString(body).seq_id))
+
+    assert seq_ids == [("save_weights", 1), ("forward_backward", 2), ("optim_step", 3)]
+    assert fb_req is not None
+    assert fb_req.data[0].rollout_tokens.length == 5
+    assert fb_req.data[0].HasField("advantage")
+    assert fb_req.data[0].advantage == pytest.approx(1.25)

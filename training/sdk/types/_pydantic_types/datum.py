@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import TYPE_CHECKING, Any, Dict
 
 import numpy as np
@@ -29,6 +31,9 @@ class Datum(StrictBase):
 
     model_input: ModelInput
 
+    advantage: float | None = None
+    """Optional scalar advantage broadcast to generated rollout_tokens positions."""
+
     @model_validator(mode="before")
     @classmethod
     def convert_tensors(cls, data: Any) -> Any:
@@ -42,6 +47,12 @@ class Datum(StrictBase):
                 data = dict(data)  # Make a copy
                 data["loss_fn_inputs"] = converted_inputs
         return data
+
+    @model_validator(mode="after")
+    def validate_advantage(self) -> "Datum":
+        if self.advantage is not None and "advantages" in self.loss_fn_inputs:
+            raise ValueError("Datum cannot specify both scalar advantage and loss_fn_inputs['advantages']")
+        return self
 
     @classmethod
     def _maybe_convert_array(cls, key: str, value: Any) -> Any:
