@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.48 (2026-12-21)
+
+Full Changelog: [v1.2.47...v1.2.48](https://github.com/fw-ai-external/python-sdk/compare/v1.2.47...v1.2.48)
+
+### Refactors
+* **training-sdk:** removed deployment-first weight sync. Create the trainer first and pass its full resource name in `hot_load_trainer_job` when creating the rollout deployment.
+
 ## 1.2.47 (2026-12-20)
 
 Full Changelog: [v1.2.46...v1.2.47](https://github.com/fw-ai-external/python-sdk/compare/v1.2.46...v1.2.47)

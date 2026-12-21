@@ -683,8 +683,7 @@ class TrainerJobManager(FireworksClient):
         if resp.status_code == 400:
             extra = (
                 "\n  Verify the request parameters match either the training_shape_ref path or the manual infra path."
-                "\n  For hotload, use one documented scope: PER_TRAINER via deployment hot_load_trainer_job, "
-                "with the trainer job resource name."
+                "\n  For hotload, set the deployment's hot_load_trainer_job to the trainer's full resource name."
             )
         return error_msg, f"{hint}{extra}"
 

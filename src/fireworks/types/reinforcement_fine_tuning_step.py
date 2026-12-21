@@ -121,13 +121,6 @@ class ReinforcementFineTuningStep(BaseModel):
     for reference models in GRPO that only need forward passes.
     """
 
-    hot_load_deployment_id: Optional[str] = FieldInfo(alias="hotLoadDeploymentId", default=None)
-    """The deployment ID used for hot loading.
-
-    When set, checkpoints are saved to this deployment's hot load bucket, enabling
-    weight swaps on inference. Only valid for service-mode or keep-alive jobs.
-    """
-
     job_progress: Optional[JobProgress] = FieldInfo(alias="jobProgress", default=None)
     """Job progress."""
 

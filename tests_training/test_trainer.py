@@ -118,7 +118,6 @@ class TestCreate:
         assert payload["nodeCount"] == 2
         assert payload["trainingConfig"]["baseModel"] == "accounts/test/models/qwen3-1p7b"
         assert payload["trainingConfig"]["region"] == "US_OHIO_1"
-        assert "hotLoadDeploymentId" not in payload
 
     def test_use_reservation_payload_defaults_true_and_supports_opt_out(self, mgr):
         default = TrainerJobConfig(base_model="accounts/test/models/qwen3-1p7b")
