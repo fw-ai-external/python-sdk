@@ -48,7 +48,6 @@ class TestReinforcementFineTuningSteps:
             eval_auto_carveout=True,
             evaluation_dataset="evaluationDataset",
             forward_only=True,
-            hot_load_deployment_id="hotLoadDeploymentId",
             keep_alive=True,
             loss_config={
                 "kl_beta": 0,
@@ -457,7 +456,6 @@ class TestAsyncReinforcementFineTuningSteps:
             eval_auto_carveout=True,
             evaluation_dataset="evaluationDataset",
             forward_only=True,
-            hot_load_deployment_id="hotLoadDeploymentId",
             keep_alive=True,
             loss_config={
                 "kl_beta": 0,

@@ -42,13 +42,6 @@ class ReinforcementFineTuningStepCreateParams(TypedDict, total=False):
     for reference models in GRPO that only need forward passes.
     """
 
-    hot_load_deployment_id: Annotated[str, PropertyInfo(alias="hotLoadDeploymentId")]
-    """The deployment ID used for hot loading.
-
-    When set, checkpoints are saved to this deployment's hot load bucket, enabling
-    weight swaps on inference. Only valid for service-mode or keep-alive jobs.
-    """
-
     keep_alive: Annotated[bool, PropertyInfo(alias="keepAlive")]
 
     loss_config: Annotated[ReinforcementLearningLossConfig, PropertyInfo(alias="lossConfig")]

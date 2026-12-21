@@ -64,7 +64,6 @@ class ReinforcementFineTuningStepsResource(SyncAPIResource):
         eval_auto_carveout: bool | Omit = omit,
         evaluation_dataset: str | Omit = omit,
         forward_only: bool | Omit = omit,
-        hot_load_deployment_id: str | Omit = omit,
         keep_alive: bool | Omit = omit,
         loss_config: ReinforcementLearningLossConfig | Omit = omit,
         node_count: int | Omit = omit,
@@ -99,10 +98,6 @@ class ReinforcementFineTuningStepsResource(SyncAPIResource):
 
           forward_only: When true, run the trainer in forward-only mode (no backward/optimizer). Used
               for reference models in GRPO that only need forward passes.
-
-          hot_load_deployment_id: The deployment ID used for hot loading. When set, checkpoints are saved to this
-              deployment's hot load bucket, enabling weight swaps on inference. Only valid for
-              service-mode or keep-alive jobs.
 
           loss_config: Reinforcement learning loss method + hyperparameters for the underlying trainer.
 
@@ -149,7 +144,6 @@ class ReinforcementFineTuningStepsResource(SyncAPIResource):
                     "eval_auto_carveout": eval_auto_carveout,
                     "evaluation_dataset": evaluation_dataset,
                     "forward_only": forward_only,
-                    "hot_load_deployment_id": hot_load_deployment_id,
                     "keep_alive": keep_alive,
                     "loss_config": loss_config,
                     "node_count": node_count,
@@ -538,7 +532,6 @@ class AsyncReinforcementFineTuningStepsResource(AsyncAPIResource):
         eval_auto_carveout: bool | Omit = omit,
         evaluation_dataset: str | Omit = omit,
         forward_only: bool | Omit = omit,
-        hot_load_deployment_id: str | Omit = omit,
         keep_alive: bool | Omit = omit,
         loss_config: ReinforcementLearningLossConfig | Omit = omit,
         node_count: int | Omit = omit,
@@ -573,10 +566,6 @@ class AsyncReinforcementFineTuningStepsResource(AsyncAPIResource):
 
           forward_only: When true, run the trainer in forward-only mode (no backward/optimizer). Used
               for reference models in GRPO that only need forward passes.
-
-          hot_load_deployment_id: The deployment ID used for hot loading. When set, checkpoints are saved to this
-              deployment's hot load bucket, enabling weight swaps on inference. Only valid for
-              service-mode or keep-alive jobs.
 
           loss_config: Reinforcement learning loss method + hyperparameters for the underlying trainer.
 
@@ -623,7 +612,6 @@ class AsyncReinforcementFineTuningStepsResource(AsyncAPIResource):
                     "eval_auto_carveout": eval_auto_carveout,
                     "evaluation_dataset": evaluation_dataset,
                     "forward_only": forward_only,
-                    "hot_load_deployment_id": hot_load_deployment_id,
                     "keep_alive": keep_alive,
                     "loss_config": loss_config,
                     "node_count": node_count,

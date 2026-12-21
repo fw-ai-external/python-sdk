@@ -637,9 +637,7 @@ class FireworksClient(_RestClient):
         output_model = f"accounts/{account_id}/models/{output_model_id}"
         path = f"/v1/{name}:promote"
         logger.info("Promoting session checkpoint '%s' -> model '%s'", name, output_model)
-        # Mirrors PromoteTrainingSessionCheckpointRequest: only output_model +
-        # base_model (no trainer_job_id / hot_load_deployment_id — the gateway
-        # resolves the bucket from the session's bound trainer).
+        # The gateway resolves the checkpoint bucket from the session's bound trainer.
         body = {"output_model": output_model, "base_model": base_model}
         resp = self._post(path, json=body, timeout=HTTP_LONG_WRITE_TIMEOUT_S)
         if not resp.is_success:

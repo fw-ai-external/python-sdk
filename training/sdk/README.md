@@ -42,7 +42,7 @@ Inherited behavior remains the same (`forward`, `forward_backward_custom`, `opti
 
 Fireworks-specific additions:
 
-- `save_weights_for_sampler_ext(name, checkpoint_type=...)` — session-scoped sampler checkpoints with base/delta support, plus `merged_base` (LoRA-only) to fold the loaded adapter into the base and export a full `HF_BASE_MODEL`. Merged-base output defaults to the source storage format; use `export_precision="bf16"`, `"nvfp4"`, `"mxfp8"`, or `"fp8_block128"` only for an explicit output override.
+- `save_weights_for_sampler_ext(name, checkpoint_type=...)` — session-scoped sampler checkpoints with base/delta support. Serverless training does not support `checkpoint_type="merged_base"`. Omit `checkpoint_type` to save the LoRA adapter. To export a full model with the adapter merged, use a dedicated trainer. Merged-base output defaults to the source storage format; use `export_precision="bf16"`, `"nvfp4"`, `"mxfp8"`, or `"fp8_block128"` only for an explicit output override.
   With RDMA enabled, delta exports are unsupported. Use `checkpoint_type="base"` for file exports.
 - `load_adapter(adapter_path)` — load HF PEFT adapter weights into a LoRA session (weights-only warm-start); required before a `merged_base` save. Pass a promoted PEFT Model resource name (`accounts/<account>/models/<name>`).
   Raw local and `gs://` paths are rejected.
@@ -194,9 +194,9 @@ account automatically from that key, so you should not pass `account_id` to
   `top_sampling_logprobs`, or extra draws with `sample_extra_tokens`. Captures
   return shared-storage references. Recapture older artifacts that contain
   inline replay data. Standard decoding still uses `top_k` and `top_p`.
-- Use a validated training shape for managed SDK provisioning. Create the rollout
-  with the trainer's full name in `hot_load_trainer_job`. Restore durable state
-  into a trainer-first run when migrating a deployment-owned run.
+- Deployment-first weight sync has been removed. Create the rollout
+  with the trainer's full name in `hot_load_trainer_job`. Without a trainer or an
+  explicit bucket type, the SDK creates a regular inference deployment.
 - Promote by checkpoint `name` from the checkpoint list. For older checkpoints
   with missing trainer storage metadata, contact Fireworks support.
 - Use a named string for the hotload cache policy and `extra_sampling` for the

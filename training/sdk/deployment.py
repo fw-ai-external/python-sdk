@@ -163,13 +163,13 @@ class DeploymentConfig:
     accelerator_type: str = "NVIDIA_H200_141GB"
     """Required for manual-path deployments (server has no default).
     Ignored when ``deployment_shape`` is set."""
-    hot_load_bucket_type: str | None = "FW_HOSTED"
+    hot_load_bucket_type: str | None = None
     hot_load_trainer_job: str | None = None
     """Trainer job whose hot_load_bucket_url this deployment should use.
     Format: accounts/{account}/rlorTrainerJobs/{job}.
     When set, the deployment shares the trainer's checkpoint bucket."""
-    enable_hot_load: bool = True
-    """Whether the deployment should be created with hot-load training support."""
+    enable_hot_load: bool | None = None
+    """Defaults to enabled when a trainer or an explicit bucket type is supplied."""
     hot_load_transition_type: str | None = None
     """How the server transitions in-flight requests during a hot load.
 
@@ -217,6 +217,10 @@ class DeploymentConfig:
 
     def __post_init__(self) -> None:
         self.hot_load_transition_type = normalize_hot_load_transition_type(self.hot_load_transition_type)
+        if self.hot_load_bucket_type is not None:
+            self.hot_load_bucket_type = self.hot_load_bucket_type.strip().upper() or None
+        if self.hot_load_trainer_job is not None:
+            self.hot_load_trainer_job = self.hot_load_trainer_job.strip() or None
 
     @classmethod
     def from_training_profile(
@@ -243,6 +247,15 @@ class DeploymentConfig:
 
     def validate(self) -> None:
         """Validate client-side invariants before sending a deployment request."""
+        if self.enable_hot_load is False and (self.hot_load_trainer_job or self.hot_load_bucket_type):
+            raise ValueError("enable_hot_load=False conflicts with hot_load_trainer_job or hot_load_bucket_type")
+        if self.enable_hot_load and not (self.hot_load_trainer_job or self.hot_load_bucket_type):
+            raise ValueError("Set hot_load_trainer_job for weight sync or specify an external hot_load_bucket_type")
+        if self.hot_load_trainer_job and self.hot_load_bucket_type not in (None, "FW_HOSTED"):
+            raise ValueError("hot_load_trainer_job requires FW_HOSTED or an omitted hot_load_bucket_type")
+        if self.hot_load_bucket_type == "FW_HOSTED" and not self.hot_load_trainer_job:
+            if (self.extra_values or {}).get("pooled_checkpoint_scope") != "true":
+                raise ValueError("Set hot_load_trainer_job to the trainer resource name for FW_HOSTED weight sync")
         if self.accept_shapeless_risk and (self.deployment_shape or "").strip():
             raise ValueError(
                 "accept_shapeless_risk cannot be combined with deployment_shape "
@@ -464,7 +477,7 @@ class DeploymentManager(_RestClient):
             "description": config.description or DEFAULT_DEPLOYMENT_DESCRIPTION,
             "minReplicaCount": config.min_replica_count,
             "maxReplicaCount": config.max_replica_count,
-            "enableHotLoad": config.enable_hot_load,
+            "enableHotLoad": bool(config.hot_load_trainer_job or config.hot_load_bucket_type),
             "forTraining": config.for_training,
         }
         if region:

@@ -59,10 +59,7 @@ def test_promote_session_checkpoint_builds_request():
         "output_model": "accounts/acct1/models/my-out",
         "base_model": "accounts/fireworks/models/qwen3-8b",
     }
-    # Session promote carries neither the job-scoped trainer_job_id nor a
-    # hot_load_deployment_id (the gateway resolves the bucket from the session).
     assert "trainer_job_id" not in captured["body"]
-    assert "hot_load_deployment_id" not in captured["body"]
     assert model["state"] == "READY"
 
 
@@ -204,7 +201,6 @@ def test_promote_training_job_checkpoint_builds_request(collection):
         "async_promotion": True,
     }
     assert "trainer_job_id" not in captured["body"]
-    assert "hot_load_deployment_id" not in captured["body"]
     assert model["state"] == "READY"
 
 

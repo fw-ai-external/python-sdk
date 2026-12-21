@@ -263,7 +263,9 @@ class TestCreateDeployment:
         assert "/deployments" in path
         assert body["description"] == "Fireworks training deployment"
         assert body["forTraining"] is False
-        assert body["enableHotLoad"] is True
+        assert body["enableHotLoad"] is False
+        assert "hotLoadBucketType" not in body
+        assert "hotLoadTrainerJob" not in body
 
     def test_create_sends_accept_shapeless_risk_query_param(self, mgr, deploy_config):
         resp = MagicMock()
@@ -300,11 +302,54 @@ class TestCreateDeployment:
         with pytest.raises(ValueError, match="accept_shapeless_risk"):
             config.validate()
 
-    def test_create_can_mark_deployment_as_training_owned(self, deploy_config):
-        body = DeploymentManager._build_deployment_body(replace(deploy_config, for_training=True))
+    @pytest.mark.parametrize("bucket_type", [None, "", "  "])
+    def test_create_can_mark_deployment_as_training_owned(
+        self, deploy_config: DeploymentConfig, bucket_type: str | None
+    ) -> None:
+        trainer = "accounts/test-acct/rlorTrainerJobs/job-1"
+        body = DeploymentManager._build_deployment_body(
+            replace(deploy_config, for_training=True, hot_load_trainer_job=trainer, hot_load_bucket_type=bucket_type)
+        )
 
         assert body["forTraining"] is True
         assert body["enableHotLoad"] is True
+        assert body["hotLoadTrainerJob"] == trainer
+        assert "hotLoadBucketType" not in body
+
+    def test_create_with_external_bucket(self, deploy_config: DeploymentConfig) -> None:
+        body = DeploymentManager._build_deployment_body(replace(deploy_config, hot_load_bucket_type="MINIO"))
+        assert body["enableHotLoad"] is True
+        assert body["hotLoadBucketType"] == "MINIO"
+        assert "hotLoadTrainerJob" not in body
+
+    def test_create_requires_hotload_source(self, deploy_config: DeploymentConfig) -> None:
+        with pytest.raises(ValueError, match="hot_load_trainer_job"):
+            DeploymentManager._build_deployment_body(replace(deploy_config, enable_hot_load=True))
+
+    @pytest.mark.parametrize("bucket_type", ["FW_HOSTED", " fw_hosted "])
+    def test_hosted_bucket_requires_trainer(self, deploy_config: DeploymentConfig, bucket_type: str) -> None:
+        with pytest.raises(ValueError, match="hot_load_trainer_job"):
+            DeploymentManager._build_deployment_body(replace(deploy_config, hot_load_bucket_type=bucket_type))
+
+    def test_pooled_host_does_not_require_a_trainer(self, deploy_config: DeploymentConfig) -> None:
+        config = replace(
+            deploy_config, hot_load_bucket_type="FW_HOSTED", extra_values={"pooled_checkpoint_scope": "true"}
+        )
+        body = DeploymentManager._build_deployment_body(config)
+        assert body["enableHotLoad"] is True
+        assert "hotLoadTrainerJob" not in body
+
+    def test_trainer_rejects_external_bucket(self, deploy_config: DeploymentConfig) -> None:
+        config = replace(
+            deploy_config, hot_load_trainer_job="accounts/a/rlorTrainerJobs/job", hot_load_bucket_type="MINIO"
+        )
+        with pytest.raises(ValueError, match="FW_HOSTED"):
+            DeploymentManager._build_deployment_body(config)
+
+    def test_disabled_hotload_rejects_binding(self, deploy_config: DeploymentConfig) -> None:
+        config = replace(deploy_config, enable_hot_load=False, hot_load_trainer_job="accounts/a/rlorTrainerJobs/job")
+        with pytest.raises(ValueError, match="enable_hot_load=False"):
+            DeploymentManager._build_deployment_body(config)
 
     def test_create_can_disable_hotload(self, mgr, deploy_config):
         body = DeploymentManager._build_deployment_body(replace(deploy_config, enable_hot_load=False))
