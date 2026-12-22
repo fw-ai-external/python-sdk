@@ -2503,7 +2503,16 @@ def test_sidecar_rejects_affinity_in_sampling_defaults() -> None:
         )
 
 
-@pytest.mark.parametrize("field,value", [("max_seq_len", 4), ("n", 4), ("echo", True)])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("max_seq_len", 4),
+        ("n", 4),
+        ("echo", True),
+        ("include_rollout_tokens", True),
+        ("rollout_tokens_format", "parquet_v1"),
+    ],
+)
 async def test_request_cannot_override_sidecar_sampling_controls(field: str, value: Any) -> None:
     sampler = FakeSampler()
     engine = _engine(sampler)

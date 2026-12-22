@@ -44,9 +44,15 @@ from fireworks.training.sdk.errors import (
 from fireworks.training.sdk.routing import (
     R3_TTL_HEADER,
     R3_STORE_HEADER,
+    ROLLOUT_TOKENS_FORMAT_HEADER,
     RoutingReferences,
     RoutingMatrixFormat,
     routing_has_gaps,
+    validate_rollout_tokens_references,
+)
+from fireworks.training.sdk._constants import (
+    INFLIGHT_SAMPLING_HEADER,
+    INFLIGHT_MIN_WEIGHT_VERSION_HEADER,
 )
 from fireworks.training.sdk._rest_client import _RestClient
 from fireworks.training.sdk.sampling_observability import (
@@ -152,6 +158,8 @@ _STORAGE_REFERENCE_FIELDS = (
     "sampling_mask_references",
     "sample_extra_format",
     "sample_extra_references",
+    "rollout_tokens_format",
+    "rollout_tokens_references",
 )
 _PARQUET_CAPTURE_FIELDS = ("top_sampling_format", "sampling_mask", "sample_extra_format")
 # Mirrors inference GeneratorParams.needs_sampling: any of these makes decoding deterministic.
@@ -314,6 +322,10 @@ class SampledCompletion:
     """Completion-only references to the complete support when ``sampling_mask="parquet_v1"`` was requested."""
     sample_extra_references: RoutingReferences | None = None
     """Completion-only shared-storage references, set when ``sample_extra_format="parquet_v1"``."""
+    rollout_tokens_references: RoutingReferences | None = None
+    """Full prompt+completion shared-storage references, set when ``include_rollout_tokens=True`` is honored."""
+    rollout_tokens_unavailable_reason: str | None = None
+    """Reason ``rollout_tokens_references`` is ``None`` when ``include_rollout_tokens=True`` was requested."""
 
 
 @dataclass(frozen=True)
@@ -386,7 +398,14 @@ class DeploymentSampler(_RestClient):
         workload_identity: Any | None = None,
         additional_headers: dict[str, str] | None = None,
         request_context: dict[str, Any] | None = None,
+        cache_namespace: str | None = None,
+        min_weight_version: int | None = None,
+        inflight: bool = False,
     ):
+        if cache_namespace is not None and not isinstance(cache_namespace, str):
+            raise ValueError("cache_namespace must be a string or None")
+        if min_weight_version is not None and (type(min_weight_version) is not int or min_weight_version < 0):
+            raise ValueError("min_weight_version must be a non-negative integer or None")
         super().__init__(
             api_key=api_key,
             base_url=inference_url,
@@ -401,12 +420,20 @@ class DeploymentSampler(_RestClient):
         self._recent_metrics: deque[ServerMetrics] = deque(maxlen=_RECENT_METRICS_MAX)
         self._diagnostic_metrics: deque[tuple[float, ServerMetrics]] = deque(maxlen=_DIAGNOSTIC_METRICS_MAX)
         self._warned_missing_sampling_logprob_fallback = False
+        self._warned_rollout_tokens_unavailable = False
         self._free_tier_rate_limit_notice = _FreeTierRateLimitNotice()
         # Optional non-sensitive identity (session/run/checkpoint/step) attached
         # to the structured error so a failure is attributable. A plain dict;
         # only recognized keys survive. Unset simply means no extra context.
         self._request_context = request_context
         self.r3_store_id: str | None = None
+        self._rollout_tokens_supported: bool = False
+        # Inflight-sampling state. ``cache_namespace`` scopes prompt-cache
+        # isolation, ``min_weight_version`` gates serving on an inflight weight
+        # version, and ``inflight`` marks requests for shared inflight weights.
+        self.cache_namespace = cache_namespace
+        self.min_weight_version = min_weight_version
+        self.inflight = inflight
 
     def _copy_for_r3_binding(self) -> DeploymentSampler:
         # Each binding owns its HTTP clients: closing or collecting another
@@ -419,18 +446,33 @@ class DeploymentSampler(_RestClient):
             tokenizer=self.tokenizer,
             additional_headers=self.additional_headers,
             request_context=self._request_context,
+            cache_namespace=self.cache_namespace,
+            min_weight_version=self.min_weight_version,
+            inflight=self.inflight,
         )
         # One free-tier rate-limit notice per sampler, shared with its bindings.
         bound._free_tier_rate_limit_notice = self._free_tier_rate_limit_notice
         return bound
 
-    def negotiate_routing_matrix_format(self, trainer_format: RoutingMatrixFormat | None, store_id: str | None) -> None:
+    def negotiate_routing_matrix_format(
+        self,
+        trainer_format: RoutingMatrixFormat | None,
+        store_id: str | None,
+        *,
+        rollout_tokens_supported: bool = False,
+    ) -> None:
         """Bind the trainer's shared store when it supports Parquet replay."""
         self.r3_store_id = store_id if trainer_format == "parquet_v1" else None
+        self._rollout_tokens_supported = bool(rollout_tokens_supported) and bool(self.r3_store_id)
 
     @property
     def routing_matrix_format(self) -> RoutingMatrixFormat | None:
         return "parquet_v1" if self.r3_store_id else None
+
+    @property
+    def rollout_tokens_supported(self) -> bool:
+        """True when bound to a v2 trainer with shared storage that accepts rollout_tokens_references."""
+        return self._rollout_tokens_supported and bool(self.r3_store_id)
 
     @staticmethod
     def _parquet_capture_requested(kwargs: Mapping[str, Any]) -> bool:
@@ -466,6 +508,24 @@ class DeploymentSampler(_RestClient):
         headers[R3_STORE_HEADER] = self.r3_store_id
         if r3_ttl_seconds is not None:
             headers[R3_TTL_HEADER] = str(r3_ttl_seconds)
+
+    def _compose_prompt_cache_isolation_key(self, caller_key: str | None) -> str | None:
+        """Scope a request's prompt-cache isolation key to this client's namespace.
+
+        Distinct inflight clients carry distinct namespaces, so they never share
+        KV; one client reuses its namespace across turns and weight updates.
+        """
+        if self.cache_namespace is None:
+            return caller_key
+        if caller_key is None or caller_key == "":
+            return self.cache_namespace
+        return f"{self.cache_namespace}:{caller_key}"
+
+    def _apply_inflight_headers(self, headers: dict[str, str]) -> None:
+        if self.min_weight_version is not None:
+            headers[INFLIGHT_MIN_WEIGHT_VERSION_HEADER] = str(self.min_weight_version)
+        if self.inflight:
+            headers[INFLIGHT_SAMPLING_HEADER] = "1"
 
     def _validate_parquet_capture_request(self, payload: Mapping[str, Any]) -> None:
         if payload.get("top_sampling_format") == payload.get("sample_extra_format") == "parquet_v1":
@@ -564,6 +624,7 @@ class DeploymentSampler(_RestClient):
         prompt_cache_key: str | None = None,
         additional_headers_snapshot: Mapping[str, str] | None = None,
         r3_ttl_seconds: int | None = None,
+        include_rollout_tokens: bool = False,
         **kwargs: Any,
     ) -> tuple[dict[str, Any], ServerMetrics]:
         """Streaming n=1 async completions request.
@@ -584,13 +645,22 @@ class DeploymentSampler(_RestClient):
         ``r3_ttl_seconds`` sets Parquet R3 retention from file creation;
         omission uses six hours.
 
+        ``include_rollout_tokens=True`` requests Parquet rollout-token capture
+        in the trainer's shared store (requires ``logprobs=True`` and a
+        trainer-bound sampler; incompatible with multimodal ``images``,
+        speculative ``prediction``/``speculation``, and ``return_token_ids_only``).
+
         Positive probability-head and extra-draw widths capture training data
         in the trainer's shared store. Enable the support mask with sampling_mask.
         """
         if r3_ttl_seconds is not None and (type(r3_ttl_seconds) is not int or r3_ttl_seconds <= 0):
             raise ValueError("r3_ttl_seconds must be a positive integer")
+        if not isinstance(include_rollout_tokens, bool):
+            raise ValueError("include_rollout_tokens must be a boolean")
         if "routing_matrix_format" in kwargs:
             raise ValueError("routing_matrix_format is selected by the trainer-bound sampler")
+        if "rollout_tokens_format" in kwargs:
+            raise ValueError("Request shared-storage rollout tokens with include_rollout_tokens=True")
         http_timeout = kwargs.pop("http_timeout", 600)
         if kwargs.get("raw_output"):
             raise ValueError(
@@ -617,21 +687,44 @@ class DeploymentSampler(_RestClient):
         # policy-gradient estimator. Explicit caller kwargs still win.
         payload.setdefault("top_p", 1.0)
         payload.setdefault("top_k", 0)
+        isolation_key = self._compose_prompt_cache_isolation_key(payload.get("prompt_cache_isolation_key"))
+        if isolation_key is not None:
+            payload["prompt_cache_isolation_key"] = isolation_key
         headers = self._inference_headers(additional_headers_snapshot)
+        self._apply_inflight_headers(headers)
         if "routing_matrix_format" in payload:
             raise ValueError("Request shared-storage routing with include_routing_matrix=True")
         self._set_capture_formats(payload)
         parquet_capture = self._parquet_capture_requested(payload)
-        if (payload.get("include_routing_matrix") or parquet_capture) and getattr(
+        if (payload.get("include_routing_matrix") or parquet_capture or include_rollout_tokens) and getattr(
             self, "_r3_binding_required", False
         ):
             raise ValueError(
                 "Bind the sampler to training_client= for R3 or Parquet top-K when the service has multiple model handles"
             )
         # These headers are owned by the trainer-bound negotiation, not caller overrides.
-        headers = {key: value for key, value in headers.items() if key.lower() not in (R3_STORE_HEADER, R3_TTL_HEADER)}
+        headers = {
+            key: value
+            for key, value in headers.items()
+            if key.lower() not in (R3_STORE_HEADER, R3_TTL_HEADER, ROLLOUT_TOKENS_FORMAT_HEADER)
+        }
         if parquet_capture:
             self._validate_parquet_capture_request(payload)
+            self._set_shared_storage_headers(headers, r3_ttl_seconds)
+        if include_rollout_tokens:
+            if payload.get("logprobs") is not True:
+                raise ValueError(
+                    f"include_rollout_tokens=True requires logprobs=True; got logprobs={payload.get('logprobs')!r}"
+                )
+            if not self.r3_store_id:
+                raise ValueError("include_rollout_tokens=True requires a trainer-bound sampler with shared storage")
+            if payload.get("images"):
+                raise ValueError("include_rollout_tokens=True is not supported with multimodal images")
+            if payload.get("prediction") is not None or payload.get("speculation") is not None:
+                raise ValueError("include_rollout_tokens=True is not supported with speculative decoding")
+            if payload.get("return_token_ids_only"):
+                raise ValueError("include_rollout_tokens=True is not supported with return_token_ids_only")
+            headers[ROLLOUT_TOKENS_FORMAT_HEADER] = "parquet_v1"
             self._set_shared_storage_headers(headers, r3_ttl_seconds)
         if payload.pop("include_routing_matrix", False):
             if not self.r3_store_id:
@@ -747,9 +840,13 @@ class DeploymentSampler(_RestClient):
             for choice in chunk.get("choices", []):
                 if choice.get("index", 0) != 0:
                     raise _SSEProtocolError("streaming completions require n=1")
-                routing_metadata.update(
-                    {key: choice[key] for key in _STORAGE_REFERENCE_FIELDS if key in choice}
-                )
+                for key in _STORAGE_REFERENCE_FIELDS:
+                    if key not in choice:
+                        continue
+                    value = choice[key]
+                    if key in routing_metadata and routing_metadata[key] != value:
+                        raise _SSEProtocolError(f"conflicting {key} values within the completion stream")
+                    routing_metadata[key] = value
                 text_delta = choice.get("text", "")
                 if text_delta:
                     if first_token_time is None:
@@ -909,6 +1006,8 @@ class DeploymentSampler(_RestClient):
         max_tokens: int = 1024,
         temperature: float = 1.0,
         max_seq_len: int | None = None,
+        *,
+        include_rollout_tokens: bool = False,
         **kwargs: Any,
     ) -> List[SampledCompletion]:
         """Sample n completions via streaming, firing n individual requests concurrently.
@@ -916,6 +1015,7 @@ class DeploymentSampler(_RestClient):
         Each completion is an independent async streaming request.
         Use ``drain_metrics()`` to inspect per-attempt observations.
         Pass ``r3_ttl_seconds`` to set Parquet R3 retention (default: six hours).
+        Pass ``include_rollout_tokens=True`` to capture Parquet rollout-token references.
         """
         if self.tokenizer is None:
             raise ValueError("Tokenizer is required for sample_with_tokens")
@@ -942,6 +1042,7 @@ class DeploymentSampler(_RestClient):
                 user_requested_logprobs,
                 routing_requested,
                 echo_mode,
+                include_rollout_tokens=include_rollout_tokens,
                 **kwargs,
             )
 
@@ -958,6 +1059,8 @@ class DeploymentSampler(_RestClient):
         stop: list[str] | list[int] | None = None,
         prompt_cache_key: str | None = None,
         additional_headers_snapshot: Mapping[str, str] | None = None,
+        *,
+        include_rollout_tokens: bool = False,
         **kwargs: Any,
     ) -> List[SampledCompletion]:
         """Sample n completions from a pre-tokenized prompt.
@@ -985,6 +1088,7 @@ class DeploymentSampler(_RestClient):
         stops are decoded with the sampler tokenizer before forwarding because
         the completions API only accepts string stop sequences.
         Pass ``r3_ttl_seconds`` to set Parquet R3 retention (default: six hours).
+        Pass ``include_rollout_tokens=True`` to capture Parquet rollout-token references.
         """
         if max_seq_len is not None and len(prompt_token_ids) >= max_seq_len:
             return []
@@ -1007,6 +1111,7 @@ class DeploymentSampler(_RestClient):
                 echo_mode,
                 prompt_cache_key=prompt_cache_key,
                 additional_headers_snapshot=additional_headers_snapshot,
+                include_rollout_tokens=include_rollout_tokens,
                 **kwargs,
             )
 
@@ -1024,6 +1129,7 @@ class DeploymentSampler(_RestClient):
         prompt_cache_key: str | None = None,
         additional_headers_snapshot: Mapping[str, str] | None = None,
         logical_request_id: str | None = None,
+        include_rollout_tokens: bool = False,
         **kwargs: Any,
     ) -> SampledRequestResult:
         """Sample one exact prompt and return request-attributed facts."""
@@ -1044,6 +1150,7 @@ class DeploymentSampler(_RestClient):
             prompt_cache_key=prompt_cache_key,
             additional_headers_snapshot=additional_headers_snapshot,
             logical_request_id=logical_request_id,
+            include_rollout_tokens=include_rollout_tokens,
             **kwargs,
         )
 
@@ -1378,6 +1485,7 @@ class DeploymentSampler(_RestClient):
         routing_requested: bool,
         echo_mode: bool,
         logical_request_id: str | None = None,
+        include_rollout_tokens: bool = False,
         **kwargs: Any,
     ) -> SampledRequestResult:
         request_started = time.monotonic()
@@ -1403,6 +1511,7 @@ class DeploymentSampler(_RestClient):
                     max_tokens=max_tokens,
                     temperature=temperature,
                     logical_request_id=logical_request_id,
+                    include_rollout_tokens=include_rollout_tokens,
                     **kwargs,
                 )
                 server_metrics.retry_attempt = attempt
@@ -1495,6 +1604,7 @@ class DeploymentSampler(_RestClient):
                         top_sampling_requested=bool(kwargs.get("top_sampling_logprobs")),
                         sampling_mask_requested=bool(kwargs.get("sampling_mask")),
                         sample_extra_requested=bool(kwargs.get("sample_extra_tokens")),
+                        rollout_tokens_requested=bool(include_rollout_tokens),
                     )
                 except Exception as e:
                     # Keep the successful raw response available to the local
@@ -1664,6 +1774,7 @@ class DeploymentSampler(_RestClient):
         top_sampling_requested: bool = False,
         sampling_mask_requested: bool = False,
         sample_extra_requested: bool = False,
+        rollout_tokens_requested: bool = False,
     ) -> List[SampledCompletion]:
         """Parse a completions API response into SampledCompletion objects."""
         completions: List[SampledCompletion] = []
@@ -1690,6 +1801,7 @@ class DeploymentSampler(_RestClient):
                 if user_requested_logprobs
                 else None
             )
+            used_raw_logprob_fallback = False
             if (
                 sampling_logprobs is not None
                 and all(value is None for value in sampling_logprobs)
@@ -1701,6 +1813,7 @@ class DeploymentSampler(_RestClient):
                 # expose only raw logprob for full-distribution sampling.
                 self._warn_missing_sampling_logprob_fallback()
                 sampling_logprobs = list(raw_logprobs)
+                used_raw_logprob_fallback = bool(sampling_logprobs)
             routing_matrices = None
             if routing_requested:
                 if (
@@ -1731,6 +1844,32 @@ class DeploymentSampler(_RestClient):
                 if any(file.get("store_id") != self.r3_store_id for file in references.files):
                     raise ValueError("Sampling references belong to a different shared storage domain")
                 sampling_references[column] = references
+
+            rollout_tokens_references = None
+            rollout_tokens_unavailable_reason: str | None = None
+            has_rollout_refs = "rollout_tokens_references" in choice
+            has_rollout_fmt = "rollout_tokens_format" in choice
+            if has_rollout_refs or has_rollout_fmt:
+                if choice.get("rollout_tokens_format") != "parquet_v1" or not has_rollout_refs:
+                    raise ValueError("Deployment returned incomplete Parquet rollout_tokens references")
+                if not self.r3_store_id or choice.get("r3_store_id") != self.r3_store_id:
+                    raise ValueError(
+                        "Deployment did not acknowledge Parquet rollout_tokens in the trainer's shared storage domain"
+                    )
+                rollout_tokens_references = validate_rollout_tokens_references(
+                    choice["rollout_tokens_references"],
+                    store_id=self.r3_store_id,
+                    min_length=1,
+                )
+            elif rollout_tokens_requested:
+                rollout_tokens_unavailable_reason = "not_returned_by_deployment"
+                if not self._warned_rollout_tokens_unavailable:
+                    self._warned_rollout_tokens_unavailable = True
+                    logger.warning(
+                        "include_rollout_tokens=True was requested, but deployment %s did not return "
+                        "rollout_tokens_references; continuing with inline tokens",
+                        self.model,
+                    )
 
             expanded_prompt_ids = choice.get("prompt_token_ids")
             if expanded_prompt_ids is not None:
@@ -1791,6 +1930,17 @@ class DeploymentSampler(_RestClient):
                     raise ValueError(f"Deployment returned {column} references without stored rows for generated tokens")
 
             full_tokens = prompt_for_full + list(completion_ids)
+            if rollout_tokens_references is not None and len(rollout_tokens_references) != len(full_tokens):
+                raise RuntimeError("rollout_tokens references do not align with full token IDs")
+            # Prompt-only echoes (len(completion_ids) == 0) legitimately have no sampling_logprob;
+            # only discard rollout_tokens_references when raw logprobs substituted for generated tokens.
+            if rollout_tokens_references is not None and used_raw_logprob_fallback and len(completion_ids) > 0:
+                logger.warning(
+                    "Discarding rollout_tokens_references because sampling_logprob was absent "
+                    "and synthesized from raw inference_logprobs (Parquet rows may carry NaN logprobs)"
+                )
+                rollout_tokens_references = None
+                rollout_tokens_unavailable_reason = "raw_logprob_fallback"
             if max_seq_len is not None and len(full_tokens) > max_seq_len:
                 logger.debug(
                     "Completion post-filtered: %d tokens > max_seq_len %d",
@@ -1814,6 +1964,8 @@ class DeploymentSampler(_RestClient):
                     top_sampling_references=sampling_references.get("top_sampling"),
                     sampling_mask_references=sampling_references.get("sampling_mask"),
                     sample_extra_references=sampling_references.get("sample_extra"),
+                    rollout_tokens_references=rollout_tokens_references,
+                    rollout_tokens_unavailable_reason=rollout_tokens_unavailable_reason,
                 )
             )
 

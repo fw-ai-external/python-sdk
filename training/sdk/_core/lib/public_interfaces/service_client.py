@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import os
+import json
 import time
 import logging
-from typing import TYPE_CHECKING, Any
+import dataclasses
+from typing import TYPE_CHECKING, Any, Mapping
 
 from fireworks.training.sdk import types
 from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
+from fireworks.training.sdk._core._exceptions import APIStatusError
 from fireworks.training.sdk._wire.negotiation import model_wire_state, session_wire_state
 from fireworks.training.sdk._core.lib.sync_only import sync_only
 from fireworks.training.sdk._core.lib.telemetry import Telemetry, capture_exceptions
@@ -19,7 +22,13 @@ from fireworks.training.sdk._core.lib.telemetry_provider import TelemetryProvide
 from fireworks.training.sdk._core.lib._auth_token_provider import resolve_api_key
 from fireworks.training.sdk._core.lib.internal_client_holder import InternalClientHolder
 from fireworks.training.sdk._core.lib.client_connection_pool_type import ClientConnectionPoolType
-from fireworks.training.sdk._core.lib.public_interfaces.api_future import AwaitableConcurrentFuture
+from fireworks.training.sdk._core.lib.public_interfaces.api_future import APIFuture, AwaitableConcurrentFuture
+from fireworks.training.sdk._core.lib.public_interfaces.custom_loss import (
+    LossHandle,
+    PerDatumLossFn,
+    trace_loss,
+    encode_graph,
+)
 
 if TYPE_CHECKING:
     from fireworks.training.sdk._core.lib.public_interfaces.rest_client import RestClient
@@ -29,6 +38,39 @@ if TYPE_CHECKING:
 # pyright: reportPrivateImportUsage=false
 
 logger = logging.getLogger(__name__)
+
+_CUSTOM_LOSS_UNSUPPORTED = "does not support server-side custom loss graphs"
+
+
+def _custom_loss_graphs_unsupported(exc: APIStatusError) -> bool:
+    """Whether a create_custom_loss error means the trainer has no graph support.
+
+    A 400 carrying the trainer's own validation message is explicit. 404/405/415
+    count only when the body is a trainer error document (JSON), so a proxy or
+    ingress error page does not silently and permanently downgrade the client.
+    """
+    text = f"{exc} {getattr(exc, 'body', '')}".lower()
+    if exc.status_code == 400:
+        return _CUSTOM_LOSS_UNSUPPORTED in text
+    if exc.status_code not in (404, 405, 415):
+        return False
+    body = getattr(exc, "body", None)
+    if isinstance(body, (dict, list)):
+        return True
+    candidates = [body]
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            candidates.append(response.text)
+        except Exception:
+            pass
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            try:
+                return isinstance(json.loads(candidate), (dict, list))
+            except ValueError:
+                continue
+    return False
 
 
 class ServiceClient(TelemetryProvider):
@@ -77,6 +119,73 @@ class ServiceClient(TelemetryProvider):
             default_headers=default_headers,
         )
         logger.info(f"ServiceClient initialized for session {self.holder._session_id}")
+
+    def create_custom_loss(
+        self, fn: PerDatumLossFn, input_ranks: Mapping[str, types.CustomLossInputRank]
+    ) -> APIFuture[LossHandle]:
+        """Trace a per-datum (loss, metrics) function once for this session.
+
+        Declare logprobs first, then named loss_fn_inputs. Ranks are 0 for scalars,
+        1 for [T] and 2 for [T, K]. Trainers without graph support run the trace locally.
+        """
+        handle = trace_loss(fn, input_ranks, self.holder.get_session_id())
+        graph = encode_graph(handle)
+
+        async def upload() -> LossHandle:
+            if session_wire_state(self.holder).wire == "v1":
+                logger.warning(
+                    "create_custom_loss: trainer uses Training API v1, which has no server-side custom loss graphs; using client-side fallback"
+                )
+                return handle
+            request = wire_codec.encode_create_custom_loss(
+                self.holder.allocate_custom_loss_seq_id(), handle.name, handle.inputs, graph
+            )
+
+            async def send() -> LossHandle:
+                try:
+                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+                        response, _ = await wire.call(
+                            client,
+                            "create_custom_loss",
+                            request,
+                            wire_pb.CreateCustomLossResponse,
+                            session_id=handle.session_id,
+                        )
+                except APIStatusError as exc:
+                    if _custom_loss_graphs_unsupported(exc):
+                        logger.warning(
+                            "create_custom_loss: trainer does not support server-side custom loss graphs; using client-side fallback (%s)",
+                            exc,
+                        )
+                        return handle
+                    raise
+                return dataclasses.replace(handle, loss_id=wire_codec.decode_create_custom_loss(response).loss_id)
+
+            # Idempotent: retries reuse the same custom_loss_seq_id and graph.
+            return await self.holder.execute_with_retries(send)
+
+        async def register() -> LossHandle:
+            # The trainer answers a repeated graph with its existing loss_id, so
+            # creating the same loss again in this session returns the same handle.
+            created = self.holder._register_custom_loss(handle)
+            if created is not None:
+                return created
+            try:
+                result = await upload()
+            except BaseException:
+                # A failed or cancelled upload must not prevent retrying this graph.
+                self.holder._unregister_custom_loss(handle)
+                raise
+            self.holder._store_custom_loss(result)
+            return result
+
+        return self.holder.run_coroutine_threadsafe(register())
+
+    async def create_custom_loss_async(
+        self, fn: PerDatumLossFn, input_ranks: Mapping[str, types.CustomLossInputRank]
+    ) -> LossHandle:
+        """Trace and await registration of a per-datum loss."""
+        return await self.create_custom_loss(fn, input_ranks)
 
     def _get_server_capabilities_submit(
         self,
@@ -184,6 +293,11 @@ class ServiceClient(TelemetryProvider):
                 queue_state_observer=QueueStateLogger(base_model, "Model creation"),
             ).result_async()
             model_id = create_model_response.model_id
+            if not getattr(self.holder, "_serverless", False):
+                # Creating a model on a dedicated trainer resets its session-scoped
+                # custom-loss registry; drop local dedup keys so the same loss can
+                # be registered again for the new model.
+                self.holder._clear_custom_losses()
             from fireworks.training.sdk._core.lib.public_interfaces.training_client import TrainingClient
 
             training_client = TrainingClient(self.holder, model_seq_id=model_seq_id, model_id=model_id)

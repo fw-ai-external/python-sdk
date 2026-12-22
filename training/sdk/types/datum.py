@@ -83,7 +83,7 @@ def _maybe_convert_array(key: str, value: Union[TensorData, "torch.Tensor", np.n
                 ) from exc
             raise
         if array.dtype.kind in ("f", "i", "u"):
-            target_dtype = _KEY_TO_TYPE[key]
+            target_dtype = _KEY_TO_TYPE.get(key, "int64" if array.dtype.kind in "iu" else "float32")
             if target_dtype == "int64":
                 array = array.astype(np.int64)
             else:
@@ -91,5 +91,8 @@ def _maybe_convert_array(key: str, value: Union[TensorData, "torch.Tensor", np.n
             return TensorData.from_numpy(array)
         if any(isinstance(item, list) for item in value):
             raise ValueError(f"{key} must be a rectangular numeric array; ragged nested lists are not supported")
-        return TensorData(data=value, dtype=_KEY_TO_TYPE[key], shape=[len(value)])
+        target_dtype = _KEY_TO_TYPE.get(key)
+        if target_dtype is None:
+            raise ValueError(f"Unsupported non-numeric list for {key!r}: pass float or integer values")
+        return TensorData(data=value, dtype=target_dtype, shape=[len(value)])
     raise TypeError(f"Unsupported loss_fn_inputs value for {key!r}: {type(value).__name__}")

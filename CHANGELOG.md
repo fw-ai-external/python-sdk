@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.49 (2026-12-22)
+
+Full Changelog: [v1.2.48...v1.2.49](https://github.com/fw-ai-external/python-sdk/compare/v1.2.48...v1.2.49)
+
+### Features
+* **training-sdk:** add Tinker-compatible server-side custom loss graphs: `ServiceClient.create_custom_loss(fn, input_ranks)` traces a per-datum `(loss, metrics)` function with `torch.fx` and registers it with the trainer; `TrainingClient.forward_backward_custom(data, loss_handle)` runs it on the server in one forward/backward pass and falls back to client-side execution on trainers without graph support.
+* **training-sdk:** add Tinker-style inflight sampling for serverless training. `save_weights_and_get_sampling_client(kind="inflight")` saves ephemeral weights under an auto-generated name, publishes them non-blockingly to the run's shared inflight weights, and returns a sampler carrying a monotonic `min_weight_version`, a fresh per-save `cache_namespace` for prompt-cache isolation, and `inflight=True`; requests wait for the required weight version (HTTP 425 while it loads). Dedicated deployments keep `kind="snapshot"` (the default).
+
 ## 1.2.48 (2026-12-21)
 
 Full Changelog: [v1.2.47...v1.2.48](https://github.com/fw-ai-external/python-sdk/compare/v1.2.47...v1.2.48)

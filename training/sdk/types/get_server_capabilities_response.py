@@ -18,5 +18,7 @@ class SupportedModel(BaseModel):
 class GetServerCapabilitiesResponse(BaseModel):
     """Response containing the server's supported models and capabilities."""
 
+    supports_custom_loss_graph: bool = False
+
     supported_models: List[SupportedModel]
     """List of models available on the server."""

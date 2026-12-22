@@ -1246,6 +1246,16 @@
             "retry_config",
             "POSITIONAL_OR_KEYWORD",
             "None"
+          ],
+          [
+            "kind",
+            "KEYWORD_ONLY",
+            "snapshot"
+          ],
+          [
+            "ttl_seconds",
+            "KEYWORD_ONLY",
+            "None"
           ]
         ]
       },
@@ -1266,6 +1276,16 @@
             "retry_config",
             "POSITIONAL_OR_KEYWORD",
             "None"
+          ],
+          [
+            "kind",
+            "KEYWORD_ONLY",
+            "snapshot"
+          ],
+          [
+            "ttl_seconds",
+            "KEYWORD_ONLY",
+            "None"
           ]
         ]
       },
@@ -1280,6 +1300,21 @@
           [
             "retry_config",
             "POSITIONAL_OR_KEYWORD",
+            "None"
+          ],
+          [
+            "name",
+            "KEYWORD_ONLY",
+            "None"
+          ],
+          [
+            "kind",
+            "KEYWORD_ONLY",
+            "snapshot"
+          ],
+          [
+            "ttl_seconds",
+            "KEYWORD_ONLY",
             "None"
           ]
         ]

@@ -116,6 +116,15 @@ def test_native_public_method_signatures_match_frozen_baseline(cls: type) -> Non
             params = expected[method]["params"].copy()
             params.remove(["concurrency_controller", "KEYWORD_ONLY", "None"])
             expected[method] = {**expected[method], "params": params}
+        for method in ("create_custom_loss", "create_custom_loss_async"):
+            expected[method] = {
+                "async": method.endswith("_async"),
+                "params": [
+                    ["self", "POSITIONAL_OR_KEYWORD", "<class 'inspect._empty'>"],
+                    ["fn", "POSITIONAL_OR_KEYWORD", "<class 'inspect._empty'>"],
+                    ["input_ranks", "POSITIONAL_OR_KEYWORD", "<class 'inspect._empty'>"],
+                ],
+            }
         expected["promote_checkpoint"] = {
             "async": False,
             "params": [
@@ -125,14 +134,6 @@ def test_native_public_method_signatures_match_frozen_baseline(cls: type) -> Non
                 ["base_model", "KEYWORD_ONLY", "<class 'inspect._empty'>"],
             ],
         }
-    if cls is sdk_client.FiretitanTrainingClient:
-        for name in (
-            "save_weights_and_get_sampling_client",
-            "save_weights_and_get_sampling_client_async",
-            "save_weights_and_get_sampling_client_submit",
-        ):
-            expected.pop(name)
-            assert not hasattr(cls, name)
     assert current == expected
 
 

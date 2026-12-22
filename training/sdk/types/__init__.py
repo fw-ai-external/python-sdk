@@ -37,6 +37,15 @@ from fireworks.training.sdk.types.telemetry_batch import TelemetryBatch as Telem
 from fireworks.training.sdk.types.telemetry_event import TelemetryEvent as TelemetryEvent
 from fireworks.training.sdk.types.get_info_request import GetInfoRequest as GetInfoRequest
 from fireworks.training.sdk.types.sampled_sequence import SampledSequence as SampledSequence
+from fireworks.training.sdk.types.custom_loss_graph import (
+    CustomLossNode as CustomLossNode,
+    CustomLossGraph as CustomLossGraph,
+    CustomLossNodeOp as CustomLossNodeOp,
+)
+from fireworks.training.sdk.types.custom_loss_input import (
+    CustomLossInput as CustomLossInput,
+    CustomLossInputRank as CustomLossInputRank,
+)
 from fireworks.training.sdk.types.get_info_response import ModelData as ModelData, GetInfoResponse as GetInfoResponse
 from fireworks.training.sdk.types.model_input_chunk import ModelInputChunk as ModelInputChunk
 from fireworks.training.sdk.types.session_end_event import SessionEndEvent as SessionEndEvent
@@ -74,8 +83,12 @@ from fireworks.training.sdk.types.future_retrieve_response import FutureRetrieve
 from fireworks.training.sdk.types.image_asset_pointer_chunk import ImageAssetPointerChunk as ImageAssetPointerChunk
 from fireworks.training.sdk.types.session_heartbeat_request import SessionHeartbeatRequest as SessionHeartbeatRequest
 from fireworks.training.sdk.types.unhandled_exception_event import UnhandledExceptionEvent as UnhandledExceptionEvent
+from fireworks.training.sdk.types.create_custom_loss_request import CreateCustomLossRequest as CreateCustomLossRequest
 from fireworks.training.sdk.types.session_heartbeat_response import (
     SessionHeartbeatResponse as SessionHeartbeatResponse,
+)
+from fireworks.training.sdk.types.create_custom_loss_response import (
+    CreateCustomLossResponse as CreateCustomLossResponse,
 )
 from fireworks.training.sdk.types.create_sampling_session_request import (
     CreateSamplingSessionRequest as CreateSamplingSessionRequest,
@@ -89,6 +102,14 @@ from fireworks.training.sdk.types.get_server_capabilities_response import (
 )
 from fireworks.training.sdk.types.save_weights_for_sampler_request import (
     SaveWeightsForSamplerRequest as SaveWeightsForSamplerRequest,
+)
+from fireworks.training.sdk._core.lib.public_interfaces.custom_loss import (
+    LossHandle as LossHandle,
+    PerDatumLossFn as PerDatumLossFn,
+    trace_loss as trace_loss,
+    encode_graph as encode_graph,
+    run_loss_handle as run_loss_handle,
+    check_loss_inputs as check_loss_inputs,
 )
 from fireworks.training.sdk.types.save_weights_for_sampler_response import (
     SaveWeightsForSamplerResponse as SaveWeightsForSamplerResponse,

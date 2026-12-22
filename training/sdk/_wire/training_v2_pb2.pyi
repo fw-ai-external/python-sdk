@@ -42,18 +42,21 @@ SEVERITY_ERROR: Severity
 SEVERITY_CRITICAL: Severity
 
 class Tensor(_message.Message):
-    __slots__ = ("dtype", "shape", "data")
+    __slots__ = ("dtype", "shape", "data", "is_scalar")
     DTYPE_FIELD_NUMBER: _ClassVar[int]
     SHAPE_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
+    IS_SCALAR_FIELD_NUMBER: _ClassVar[int]
     dtype: DType
     shape: _containers.RepeatedScalarFieldContainer[int]
     data: bytes
+    is_scalar: bool
     def __init__(
         self,
         dtype: _Optional[_Union[DType, str]] = ...,
         shape: _Optional[_Iterable[int]] = ...,
         data: _Optional[bytes] = ...,
+        is_scalar: bool = ...,
     ) -> None: ...
 
 class TextChunk(_message.Message):
@@ -245,6 +248,79 @@ class TrainingRequest(_message.Message):
         loss_fn: _Optional[str] = ...,
         loss_fn_config: _Optional[_Mapping[str, ConfigValue]] = ...,
     ) -> None: ...
+
+class CustomLossInput(_message.Message):
+    __slots__ = ("name", "rank")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    RANK_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    rank: int
+    def __init__(self, name: _Optional[str] = ..., rank: _Optional[int] = ...) -> None: ...
+
+class CustomLossNode(_message.Message):
+    __slots__ = ("op", "name", "target", "args", "kwargs")
+    class KwargsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: ConfigValue
+        def __init__(
+            self, key: _Optional[str] = ..., value: _Optional[_Union[ConfigValue, _Mapping]] = ...
+        ) -> None: ...
+
+    OP_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    TARGET_FIELD_NUMBER: _ClassVar[int]
+    ARGS_FIELD_NUMBER: _ClassVar[int]
+    KWARGS_FIELD_NUMBER: _ClassVar[int]
+    op: str
+    name: str
+    target: str
+    args: _containers.RepeatedCompositeFieldContainer[ConfigValue]
+    kwargs: _containers.MessageMap[str, ConfigValue]
+    def __init__(
+        self,
+        op: _Optional[str] = ...,
+        name: _Optional[str] = ...,
+        target: _Optional[str] = ...,
+        args: _Optional[_Iterable[_Union[ConfigValue, _Mapping]]] = ...,
+        kwargs: _Optional[_Mapping[str, ConfigValue]] = ...,
+    ) -> None: ...
+
+class CustomLossGraph(_message.Message):
+    __slots__ = ("format", "nodes")
+    FORMAT_FIELD_NUMBER: _ClassVar[int]
+    NODES_FIELD_NUMBER: _ClassVar[int]
+    format: int
+    nodes: _containers.RepeatedCompositeFieldContainer[CustomLossNode]
+    def __init__(
+        self, format: _Optional[int] = ..., nodes: _Optional[_Iterable[_Union[CustomLossNode, _Mapping]]] = ...
+    ) -> None: ...
+
+class CreateCustomLossRequest(_message.Message):
+    __slots__ = ("custom_loss_seq_id", "name", "inputs", "graph")
+    CUSTOM_LOSS_SEQ_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    INPUTS_FIELD_NUMBER: _ClassVar[int]
+    GRAPH_FIELD_NUMBER: _ClassVar[int]
+    custom_loss_seq_id: int
+    name: str
+    inputs: _containers.RepeatedCompositeFieldContainer[CustomLossInput]
+    graph: CustomLossGraph
+    def __init__(
+        self,
+        custom_loss_seq_id: _Optional[int] = ...,
+        name: _Optional[str] = ...,
+        inputs: _Optional[_Iterable[_Union[CustomLossInput, _Mapping]]] = ...,
+        graph: _Optional[_Union[CustomLossGraph, _Mapping]] = ...,
+    ) -> None: ...
+
+class CreateCustomLossResponse(_message.Message):
+    __slots__ = ("loss_id",)
+    LOSS_ID_FIELD_NUMBER: _ClassVar[int]
+    loss_id: str
+    def __init__(self, loss_id: _Optional[str] = ...) -> None: ...
 
 class CreateSessionRequest(_message.Message):
     __slots__ = ("tags", "user_metadata", "sdk_version", "project_id")
@@ -460,17 +536,20 @@ class LossCapabilities(_message.Message):
         "supports_score_centering",
         "supports_policy_importance_sampling",
         "supports_mc_score_centering",
+        "supports_custom_loss_graph",
     )
     SUPPORTS_TARGET_LOGPROB_SUPPORT_FIELD_NUMBER: _ClassVar[int]
     SUPPORTS_REINFORCE_FIELD_NUMBER: _ClassVar[int]
     SUPPORTS_SCORE_CENTERING_FIELD_NUMBER: _ClassVar[int]
     SUPPORTS_POLICY_IMPORTANCE_SAMPLING_FIELD_NUMBER: _ClassVar[int]
     SUPPORTS_MC_SCORE_CENTERING_FIELD_NUMBER: _ClassVar[int]
+    SUPPORTS_CUSTOM_LOSS_GRAPH_FIELD_NUMBER: _ClassVar[int]
     supports_target_logprob_support: bool
     supports_reinforce: bool
     supports_score_centering: bool
     supports_policy_importance_sampling: bool
     supports_mc_score_centering: bool
+    supports_custom_loss_graph: bool
     def __init__(
         self,
         supports_target_logprob_support: bool = ...,
@@ -478,6 +557,7 @@ class LossCapabilities(_message.Message):
         supports_score_centering: bool = ...,
         supports_policy_importance_sampling: bool = ...,
         supports_mc_score_centering: bool = ...,
+        supports_custom_loss_graph: bool = ...,
     ) -> None: ...
 
 class CreateModelResult(_message.Message):
@@ -931,17 +1011,26 @@ class WeightSyncResult(_message.Message):
     ) -> None: ...
 
 class ServerCapabilities(_message.Message):
-    __slots__ = ("supported_models", "max_request_seq_len", "internal_seq_len", "seq_len_alignment", "seq_len_min")
+    __slots__ = (
+        "supported_models",
+        "max_request_seq_len",
+        "internal_seq_len",
+        "seq_len_alignment",
+        "seq_len_min",
+        "supports_custom_loss_graph",
+    )
     SUPPORTED_MODELS_FIELD_NUMBER: _ClassVar[int]
     MAX_REQUEST_SEQ_LEN_FIELD_NUMBER: _ClassVar[int]
     INTERNAL_SEQ_LEN_FIELD_NUMBER: _ClassVar[int]
     SEQ_LEN_ALIGNMENT_FIELD_NUMBER: _ClassVar[int]
     SEQ_LEN_MIN_FIELD_NUMBER: _ClassVar[int]
+    SUPPORTS_CUSTOM_LOSS_GRAPH_FIELD_NUMBER: _ClassVar[int]
     supported_models: _containers.RepeatedScalarFieldContainer[str]
     max_request_seq_len: int
     internal_seq_len: int
     seq_len_alignment: int
     seq_len_min: int
+    supports_custom_loss_graph: bool
     def __init__(
         self,
         supported_models: _Optional[_Iterable[str]] = ...,
@@ -949,6 +1038,7 @@ class ServerCapabilities(_message.Message):
         internal_seq_len: _Optional[int] = ...,
         seq_len_alignment: _Optional[int] = ...,
         seq_len_min: _Optional[int] = ...,
+        supports_custom_loss_graph: bool = ...,
     ) -> None: ...
 
 class Checkpoint(_message.Message):

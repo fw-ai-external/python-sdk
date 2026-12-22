@@ -2621,18 +2621,22 @@ class TestFiretitanServiceClientManagedCompat:
             from_env.close()
 
     def test_firetitan_sampling_client_pickle_preserves_negotiated_routing(self, monkeypatch):
-        # A negotiated parquet_v1 R3 binding must survive pickling to workers.
+        # A negotiated parquet_v1 R3 binding and rollout_tokens_supported must survive pickling to workers.
         monkeypatch.setenv("FIREWORKS_API_KEY", "fw_test")
         sampler = FiretitanSamplingClient.create(
             inference_url="https://api.example.com/training/v1/serverless",
             model="accounts/test-account/trainingSessions/ts-remote456/checkpoints/test-account/run-0123456789abcdef0123456789abcdef/step-2",
             api_key="fw_test",
         )
-        sampler.deployment_sampler.negotiate_routing_matrix_format("parquet_v1", "store-1")
+        assert sampler.rollout_tokens_supported is False
+        sampler.deployment_sampler.negotiate_routing_matrix_format(
+            "parquet_v1", "store-1", rollout_tokens_supported=True
+        )
         restored = pickle.loads(pickle.dumps(sampler))
         try:
             assert restored.deployment_sampler.r3_store_id == "store-1"
             assert restored.deployment_sampler.routing_matrix_format == "parquet_v1"
+            assert restored.rollout_tokens_supported is True
         finally:
             sampler.close()
             restored.close()
