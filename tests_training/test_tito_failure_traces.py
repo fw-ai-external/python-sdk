@@ -239,6 +239,9 @@ async def test_failed_parse_retains_raw_trajectory_and_next_trajectory_succeeds(
     [
         ("tool_unknown_name", "stop", False, None, True),
         ("tool_missing_name", "tool_calls", True, None, True),
+        ("tool_invalid_json", "stop", False, None, True),
+        ("tool_invalid_json", "stop", False, False, False),
+        ("tool_invalid_json", "length", False, None, False),
         ("tool_invalid_argument", "stop", False, True, True),
         ("tool_invalid_argument", "stop", False, None, False),
         ("tool_arguments_invalid_json", "stop", False, False, False),

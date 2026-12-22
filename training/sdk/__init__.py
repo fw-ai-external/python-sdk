@@ -25,6 +25,19 @@ from importlib import import_module
 # small module allowlist. Keep root import side-effect-free, and update that
 # allowlist whenever a sidecar-visible export gains a new runtime dependency.
 _EXPORTS = {
+    "run_loss_handle": ("fireworks.training.sdk._core.lib.public_interfaces.custom_loss", "run_loss_handle"),
+    "encode_graph": ("fireworks.training.sdk._core.lib.public_interfaces.custom_loss", "encode_graph"),
+    "check_loss_inputs": ("fireworks.training.sdk._core.lib.public_interfaces.custom_loss", "check_loss_inputs"),
+    "trace_loss": ("fireworks.training.sdk._core.lib.public_interfaces.custom_loss", "trace_loss"),
+    "PerDatumLossFn": ("fireworks.training.sdk._core.lib.public_interfaces.custom_loss", "PerDatumLossFn"),
+    "LossHandle": ("fireworks.training.sdk._core.lib.public_interfaces.custom_loss", "LossHandle"),
+    "CreateCustomLossResponse": ("fireworks.training.sdk.types.create_custom_loss_response", "CreateCustomLossResponse"),
+    "CreateCustomLossRequest": ("fireworks.training.sdk.types.create_custom_loss_request", "CreateCustomLossRequest"),
+    "CustomLossGraph": ("fireworks.training.sdk.types.custom_loss_graph", "CustomLossGraph"),
+    "CustomLossNode": ("fireworks.training.sdk.types.custom_loss_graph", "CustomLossNode"),
+    "CustomLossNodeOp": ("fireworks.training.sdk.types.custom_loss_graph", "CustomLossNodeOp"),
+    "CustomLossInput": ("fireworks.training.sdk.types.custom_loss_input", "CustomLossInput"),
+    "CustomLossInputRank": ("fireworks.training.sdk.types.custom_loss_input", "CustomLossInputRank"),
     "APIFuture": ("fireworks.training.sdk._core.lib.public_interfaces.api_future", "APIFuture"),
     "APIError": ("fireworks.training.sdk._core._exceptions", "APIError"),
     "APIStatusError": ("fireworks.training.sdk._core._exceptions", "APIStatusError"),

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Literal
+import re
+from typing import Literal, Sequence
 from dataclasses import dataclass
 
 RoutingMatrixFormat = Literal["parquet_v1"]
 R3_STORE_HEADER = "x-fireworks-r3-store-id"
 R3_TTL_HEADER = "x-fireworks-r3-ttl-seconds"
+ROLLOUT_TOKENS_FORMAT_HEADER = "x-fireworks-rollout-tokens-format"
+_CANONICAL_UUID_RE = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
 
 @dataclass(frozen=True)
@@ -182,23 +185,91 @@ def sample_extra_model_input_kwargs(value, length: int) -> dict:
     return {"sample_extra_references": references.to_dict()}
 
 
+def _validate_rollout_file(
+    file: dict,
+    *,
+    store_id: str | None = None,
+    now: float | None = None,
+    min_ttl_seconds: float = 0.0,
+) -> tuple[str, str]:
+    file_store_id = file.get("store_id")
+    if not isinstance(file_store_id, str) or not file_store_id:
+        raise ValueError("rollout_tokens_references file requires a non-empty store_id")
+    if store_id is not None and file_store_id != store_id:
+        raise ValueError("rollout_tokens_references belong to a different shared storage domain")
+    file_id = file.get("file_id")
+    if not isinstance(file_id, str) or not _CANONICAL_UUID_RE.fullmatch(file_id):
+        raise ValueError(f"rollout_tokens_references file_id must be a canonical lowercase UUID: {file_id!r}")
+    if file.get("format") != "parquet_v1":
+        raise ValueError("Unsupported rollout_tokens_references file format")
+    row_count = file.get("row_count")
+    if type(row_count) is not int or row_count <= 0:
+        raise ValueError("rollout_tokens_references file row_count must be a positive integer")
+    expires_at = file.get("expires_at")
+    if type(expires_at) is not int or expires_at <= 0:
+        raise ValueError("rollout_tokens_references file expires_at must be a positive integer")
+    if now is not None and expires_at <= now + min_ttl_seconds:
+        raise ValueError(
+            f"rollout_tokens_references file {file_id} is expired or within min_ttl_seconds "
+            f"(expires_at={expires_at}, now={now}, min_ttl_seconds={min_ttl_seconds})"
+        )
+    return (file_store_id, file_id)
+
+
 def validate_rollout_tokens_references(
     value,
     *,
     has_chunks: bool = False,
     store_id: str | None = None,
+    now: float | None = None,
+    min_ttl_seconds: float = 0.0,
+    min_length: int = 2,
 ) -> RoutingReferences:
     """Validate shared-storage ``rollout_tokens_references`` and return a normalized ``RoutingReferences``."""
     if has_chunks:
         raise ValueError("rollout_tokens_references and model_input.chunks are mutually exclusive")
+    if type(min_length) is not int or min_length < 1:
+        raise ValueError("min_length must be a positive integer")
     references = value if isinstance(value, RoutingReferences) else RoutingReferences.from_dict(value)
-    if len(references) < 2:
-        raise ValueError("rollout_tokens_references must contain at least 2 tokens")
+    if len(references) < min_length:
+        raise ValueError(f"rollout_tokens_references must contain at least {min_length} tokens")
     if routing_has_gaps(references):
         raise ValueError("rollout_tokens_references cannot contain gap spans")
-    if store_id is not None and any(file.get("store_id") != store_id for file in references.files):
-        raise ValueError("rollout_tokens_references belong to a different shared storage domain")
+    seen: dict[tuple[str, str], dict] = {}
+    for file in references.files:
+        identity = _validate_rollout_file(file, store_id=store_id, now=now, min_ttl_seconds=min_ttl_seconds)
+        if identity in seen and seen[identity] != file:
+            raise ValueError(f"Conflicting metadata for rollout_tokens file {identity[0]}/{identity[1]}")
+        seen[identity] = file
     return references
+
+
+def validate_rollout_tokens_batch(
+    references_list: Sequence[RoutingReferences | dict],
+    *,
+    store_id: str | None = None,
+    now: float | None = None,
+    min_ttl_seconds: float = 0.0,
+) -> list[RoutingReferences]:
+    """Validate a batch of ``rollout_tokens_references`` including cross-datum file metadata consistency."""
+    validated: list[RoutingReferences] = []
+    seen: dict[tuple[str, str], dict] = {}
+    for raw in references_list:
+        refs = validate_rollout_tokens_references(
+            raw,
+            store_id=store_id,
+            now=now,
+            min_ttl_seconds=min_ttl_seconds,
+        )
+        for file in refs.files:
+            identity = (file["store_id"], file["file_id"])
+            if identity in seen and seen[identity] != file:
+                raise ValueError(
+                    f"Conflicting metadata across datums for rollout_tokens file {identity[0]}/{identity[1]}"
+                )
+            seen[identity] = file
+        validated.append(refs)
+    return validated
 
 
 def rollout_tokens_model_input_kwargs(value) -> dict:

@@ -65,10 +65,12 @@ from fireworks.training.sdk._comms import Comms, comms_context
 from fireworks.training.sdk.routing import (
     RoutingReferences,
     RoutingMatrixFormat,
+    validate_rollout_tokens_batch,
     validate_rollout_tokens_references,
 )
 from fireworks.training.sdk.decision import SamplerCheckpointMetadata
 from fireworks.training.sdk._constants import (
+    INFLIGHT_PUBLISH_WEIGHTS_PATH,
     CLEANUP_DEPLOYMENT_ON_CLOSE_DELETE,
     CLEANUP_DEPLOYMENT_ON_CLOSE_SCALE_TO_ZERO,
     DeploymentCleanupOnClose,
@@ -105,9 +107,12 @@ from fireworks.training.sdk._core.lib.public_interfaces.api_future import APIFut
 from fireworks.training.sdk._core.lib.public_interfaces.rest_client import RestClient
 from fireworks.training.sdk._core.lib.public_interfaces.service_client import ServiceClient, _get_default_headers
 from fireworks.training.sdk._core.lib.public_interfaces.training_client import (
+    CustomLossFnV1,
     TrainingClient,
     _admit_call,
+    _backward_custom_loss,
     _resolve_optim_params,
+    _mask_ignored_linear_weights,
     combine_fwd_bwd_output_results,
 )
 
@@ -329,6 +334,11 @@ class _SamplingClientPickleState:
     r3_store_id: str | None
     r3_binding_required: bool
     api_key: str | None = None
+    # Inflight-sampling state; defaults keep older handles/pickles decodable.
+    cache_namespace: str | None = None
+    min_weight_version: int | None = None
+    inflight: bool = False
+    rollout_tokens_supported: bool = False
 
 
 def _unpickle_firetitan_sampling_client(
@@ -356,12 +366,19 @@ def _unpickle_firetitan_sampling_client(
         workload_identity=workload_identity,
         tokenizer=tokenizer,
         additional_headers=state.additional_headers,
+        cache_namespace=state.cache_namespace,
+        min_weight_version=state.min_weight_version,
+        inflight=state.inflight,
     )
     client.deployment_sampler._r3_binding_required = state.r3_binding_required
     if state.r3_store_id is not None:
         # Re-negotiate the trainer shared-storage binding; the matrix format
         # upgrade stays lazy (first request probes inference support).
-        client.deployment_sampler.negotiate_routing_matrix_format("parquet_v1", state.r3_store_id)
+        client.deployment_sampler.negotiate_routing_matrix_format(
+            "parquet_v1",
+            state.r3_store_id,
+            rollout_tokens_supported=state.rollout_tokens_supported,
+        )
     if state.request_context is not None:
         client.deployment_sampler._request_context = dict(state.request_context)
     return client
@@ -399,6 +416,9 @@ class FiretitanSamplingClient(SamplingClient):
         workload_identity: WorkloadIdentity | WorkloadIdentityAuth | None = None,
         tokenizer: PreTrainedTokenizerBase | None = None,
         additional_headers: dict[str, str] | None = None,
+        cache_namespace: str | None = None,
+        min_weight_version: int | None = None,
+        inflight: bool = False,
     ) -> "FiretitanSamplingClient":
         """Build a Tinker-compatible client and the underlying sampler."""
         sampler = DeploymentSampler(
@@ -408,6 +428,9 @@ class FiretitanSamplingClient(SamplingClient):
             workload_identity=workload_identity,
             tokenizer=tokenizer,
             additional_headers=additional_headers,
+            cache_namespace=cache_namespace,
+            min_weight_version=min_weight_version,
+            inflight=inflight,
         )
         return cls(sampler)
 
@@ -425,7 +448,16 @@ class FiretitanSamplingClient(SamplingClient):
             r3_store_id=sampler.r3_store_id,
             r3_binding_required=bool(getattr(sampler, "_r3_binding_required", False)),
             api_key=None if extract_workload_identity_auth(sampler) is not None else sampler.api_key,
+            cache_namespace=getattr(sampler, "cache_namespace", None),
+            min_weight_version=getattr(sampler, "min_weight_version", None),
+            inflight=bool(getattr(sampler, "inflight", False)),
+            rollout_tokens_supported=bool(getattr(sampler, "rollout_tokens_supported", False)),
         )
+
+    @property
+    def rollout_tokens_supported(self) -> bool:
+        """True when this sampler is bound to a v2 trainer that accepts rollout_tokens_references."""
+        return self.deployment_sampler.rollout_tokens_supported
 
     def __reduce__(self):
         """Pickle the client for multi-process use (Tinker parity).
@@ -1193,6 +1225,7 @@ def _create_base_only_training_client(
         supports_target_logprob_support=getattr(response, "supports_target_logprob_support", None),
         supports_reinforce=getattr(response, "supports_reinforce", None),
         supports_score_centering=getattr(response, "supports_score_centering", None),
+        supports_custom_loss_graph=getattr(response, "supports_custom_loss_graph", False),
         supports_mc_score_centering=getattr(response, "supports_mc_score_centering", None),
         supports_topk_score_centering=getattr(response, "supports_topk_score_centering", None),
         supports_policy_importance_sampling=getattr(response, "supports_policy_importance_sampling", None),
@@ -1578,6 +1611,14 @@ def _validate_score_centering_references(data: list[types.Datum], estimator: str
             )
 
 
+class _InflightVersionConflict(RuntimeError):
+    """The serving run already published a newer inflight weight version."""
+
+    def __init__(self, current_weight_version: int, message: str) -> None:
+        super().__init__(message)
+        self.current_weight_version = current_weight_version
+
+
 class FiretitanTrainingClient(TrainingClient):
     """TrainingClient with firetitan-specific extensions.
 
@@ -1626,6 +1667,7 @@ class FiretitanTrainingClient(TrainingClient):
         supports_target_logprob_support: bool | None = None,
         supports_reinforce: bool | None = None,
         supports_score_centering: bool | None = None,
+        supports_custom_loss_graph: bool = False,
         supports_mc_score_centering: bool | None = None,
         supports_topk_score_centering: bool | None = None,
         supports_policy_importance_sampling: bool | None = None,
@@ -1649,6 +1691,7 @@ class FiretitanTrainingClient(TrainingClient):
         self.supports_target_logprob_support = supports_target_logprob_support is True
         self.supports_reinforce = supports_reinforce is True
         self.supports_score_centering = supports_score_centering is True
+        self.supports_custom_loss_graph = supports_custom_loss_graph
         self.supports_mc_score_centering = supports_mc_score_centering is True
         self.supports_topk_score_centering = supports_topk_score_centering is True
         self.supports_policy_importance_sampling = supports_policy_importance_sampling is True
@@ -1685,6 +1728,11 @@ class FiretitanTrainingClient(TrainingClient):
         # so that GCS paths are unique even when the deployment_id is reused.
         self.session_id: str = generate_session_id()
         logger.info("FiretitanTrainingClient session_id: %s", self.session_id)
+        # Inflight sampling bookkeeping: monotonic per-run weight versions
+        # and the publish serialization lock.
+        self._inflight_weight_version = 0
+        self._inflight_version_lock = threading.Lock()
+        self._inflight_async_lock: asyncio.Lock | None = None
 
     def unload_model(self) -> APIFuture[types.UnloadModelResponse]:
         """Unload after accepted operations finish, returning a completion future.
@@ -1715,13 +1763,17 @@ class FiretitanTrainingClient(TrainingClient):
                     return await client.models.unload(request=types.UnloadModelRequest(model_id=model_id))
 
             future = await self._submit_on_wire(v1, "unload_model", wire_pb.UnloadModelRequest)
-            return await _APIFuture(
+            response = await _APIFuture(
                 types.UnloadModelResponse,
                 self.holder,
                 future,
                 request_start_time=start,
                 request_type="Unload model",
             ).result_async()
+            # Unloading can clear the server's session registry (the last model
+            # of a session), so drop the local dedup keys too.
+            self.holder._clear_custom_losses()
+            return response
 
         with self._request_id_lock:
             if self._unload_future is not None:
@@ -1737,7 +1789,7 @@ class FiretitanTrainingClient(TrainingClient):
         """The CP serverless training run id (``run-<hex>``) this model is, parsed
         from ``model_id`` (``{run_id}:train:{seq}``). None for non-run-scoped
         models (managed / dedicated / base-only)."""
-        return _run_id_from_model_id(self.model_id)
+        return _run_id_from_model_id(getattr(self, "model_id", None))
 
     def _attach_sampler_backend(self, backend: Any) -> "FiretitanTrainingClient":
         """Attach SDK-owned sampler backend state to this training client."""
@@ -2523,13 +2575,20 @@ class FiretitanTrainingClient(TrainingClient):
     async def forward_backward_custom_async(
         self,
         data: list[types.Datum],
-        loss_fn: Callable,
+        loss_fn: CustomLossFnV1 | types.LossHandle,
         *,
         loss_type_input: Literal["logprobs"] = "logprobs",
         output: Literal["logprobs", "embedding", "projection", "cos_similarity_matrix"] = "logprobs",
         pooling: Literal["mean", "last"] = "mean",
         precomputed_forward: types.ForwardBackwardOutput | None = None,
     ) -> APIFuture[types.ForwardBackwardOutput]:
+        if isinstance(loss_fn, types.LossHandle):
+            if output != "logprobs":
+                raise ValueError("LossHandle requires output='logprobs'")
+            if loss_fn.loss_id is not None and precomputed_forward is None:
+                return await super().forward_backward_custom_async(data, loss_fn, loss_type_input=loss_type_input)
+            if precomputed_forward is not None:
+                self._validate_loss_handle(loss_fn, data)
         if output == "logprobs":
             if precomputed_forward is not None:
                 return await self._forward_backward_custom_from_forward_async(
@@ -2626,7 +2685,7 @@ class FiretitanTrainingClient(TrainingClient):
     async def _forward_backward_custom_from_forward_async(
         self,
         data: list[types.Datum],
-        loss_fn: Callable,
+        loss_fn: CustomLossFnV1 | types.LossHandle,
         *,
         precomputed_forward: types.ForwardBackwardOutput,
         loss_type_input: Literal["logprobs"],
@@ -2667,7 +2726,11 @@ class FiretitanTrainingClient(TrainingClient):
 
             logprob_data = out["logprobs"]
             logprob_count = _tensor_value_count(logprob_data)
-            target_count = _tensor_value_count(target_tokens)
+            target_count = (
+                int(math.prod(target_tokens.shape))
+                if getattr(target_tokens, "sparse_crow_indices", None) is not None and target_tokens.shape is not None
+                else _tensor_value_count(target_tokens)
+            )
             if logprob_count != target_count:
                 raise ValueError(
                     "precomputed_forward logprobs must align with target_tokens; "
@@ -2684,22 +2747,22 @@ class FiretitanTrainingClient(TrainingClient):
                     raise ValueError(f"precomputed_forward output {index} has an invalid logprob shape") from err
             logprobs_list.append(logprob.requires_grad_(True))
 
-        loss, metrics = loss_fn(data, logprobs_list)
-        loss.backward()
+        add_metrics = _backward_custom_loss(loss_fn, data, logprobs_list)
 
         linear_loss_data = []
         for index, (datum, logprob) in enumerate(zip(data, logprobs_list, strict=True)):
             if logprob.grad is None:
                 raise ValueError(f"No gradient computed for precomputed logprob tensor {index}")
             linear_weights = -logprob.grad.detach().to(dtype=torch.float32).reshape(-1).cpu()
+            target_tokens = datum.loss_fn_inputs["target_tokens"]
             linear_loss_data.append(
                 types.Datum(
                     model_input=datum.model_input,
                     loss_fn_inputs={
-                        "target_tokens": datum.loss_fn_inputs["target_tokens"],
-                        # Backend CE computes -logprobs * weights.
+                        "target_tokens": target_tokens,
+                        # Backend CE computes -logprobs * weights; mask ignored (<0) targets.
                         "weights": types.TensorData(
-                            data=linear_weights.numpy(),
+                            data=_mask_ignored_linear_weights(linear_weights, target_tokens),
                             dtype="float32",
                             shape=list(logprob.grad.shape),
                         ),
@@ -2713,18 +2776,12 @@ class FiretitanTrainingClient(TrainingClient):
             None,
         )
 
-        def add_custom_metrics(
-            result: types.ForwardBackwardOutput,
-        ) -> types.ForwardBackwardOutput:
-            result.metrics.update(metrics)
-            return result
-
-        return _MappedAPIFuture(backward_future, add_custom_metrics)
+        return _MappedAPIFuture(backward_future, add_metrics)
 
     def forward_backward_custom(
         self,
         data: list[types.Datum],
-        loss_fn: Callable,
+        loss_fn: CustomLossFnV1 | types.LossHandle,
         *,
         loss_type_input: Literal["logprobs"] = "logprobs",
         output: Literal["logprobs", "embedding", "projection", "cos_similarity_matrix"] = "logprobs",
@@ -2748,7 +2805,13 @@ class FiretitanTrainingClient(TrainingClient):
             )
         ).result()
 
+    @property
+    def rollout_tokens_supported(self) -> bool:
+        """True when this client uses Training API v2 with shared storage and trainer rollout_tokens support."""
+        return self.wire == "v2" and bool(self.supports_rollout_tokens_references) and bool(self.r3_store_id)
+
     def _validate_replay_references(self, data: list[types.Datum]) -> None:
+        rollout_batch: list[RoutingReferences] = []
         for datum in data:
             model_input = datum.model_input
             if getattr(model_input, "routing_matrices", None) is not None:
@@ -2757,10 +2820,12 @@ class FiretitanTrainingClient(TrainingClient):
             if rollout_raw is not None:
                 if not self.r3_store_id:
                     raise ValueError("rollout_tokens_references require trainer shared storage")
-                validate_rollout_tokens_references(
-                    rollout_raw,
-                    has_chunks=bool(model_input.chunks),
-                    store_id=self.r3_store_id,
+                rollout_batch.append(
+                    validate_rollout_tokens_references(
+                        rollout_raw,
+                        has_chunks=bool(model_input.chunks),
+                        store_id=self.r3_store_id,
+                    )
                 )
             for field in (
                 "routing_references",
@@ -2783,6 +2848,8 @@ class FiretitanTrainingClient(TrainingClient):
                     raise ValueError(f"{field} must match the model input token length")
                 if any(file.get("store_id") != self.r3_store_id for file in references.files):
                     raise ValueError(f"{field} belong to a different shared storage domain")
+        if rollout_batch:
+            validate_rollout_tokens_batch(rollout_batch, store_id=self.r3_store_id)
 
     async def forward_backward_contrastive_async(
         self,
@@ -3317,6 +3384,454 @@ class FiretitanTrainingClient(TrainingClient):
             save_kwargs["metadata"] = metadata
         return await asyncio.to_thread(self.save_weights_for_sampler, name, **save_kwargs)
 
+    @staticmethod
+    def _validate_sampling_client_kind(kind: Any) -> str:
+        if kind not in ("snapshot", "inflight"):
+            raise ValueError(f"kind must be 'snapshot' or 'inflight', got {kind!r}")
+        return kind
+
+    @_admit_call
+    def save_weights_and_get_sampling_client(
+        self,
+        name: str | None = None,
+        retry_config=None,
+        *,
+        kind: Literal["snapshot", "inflight"] = "snapshot",
+        ttl_seconds: int | None = None,
+    ) -> FiretitanSamplingClient:
+        """Save sampler weights and return a sampling client for them.
+
+        ``kind="snapshot"`` preserves pinned snapshot behavior: save the weights
+        under ``name`` (auto-generated when omitted) and return a sampling
+        client pinned to that snapshot.
+
+        ``kind="inflight"`` (serverless only) saves ephemeral sampler weights
+        under an auto-generated name, publishes them non-blockingly to the
+        run's shared inflight weights, and returns a sampling client whose
+        requests require at least this publish's monotonic ``min_weight_version``
+        and carry a fresh per-save ``cache_namespace`` for prompt-cache
+        isolation. The publish returns once saved and published; serving
+        replicas load the new weights in the background. Dedicated deployments
+        reject ``kind="inflight"``.
+        """
+        kind = self._validate_sampling_client_kind(kind)
+        if kind == "snapshot":
+            return self._save_snapshot_and_get_sampling_client(name, retry_config, ttl_seconds)
+        return self.save_weights_and_get_sampling_client_submit(
+            retry_config,
+            name=name,
+            kind=kind,
+            ttl_seconds=ttl_seconds,
+        ).result()
+
+    async def save_weights_and_get_sampling_client_async(
+        self,
+        name: str | None = None,
+        retry_config=None,
+        *,
+        kind: Literal["snapshot", "inflight"] = "snapshot",
+        ttl_seconds: int | None = None,
+    ) -> FiretitanSamplingClient:
+        """Async variant of :meth:`save_weights_and_get_sampling_client`."""
+        return await self.save_weights_and_get_sampling_client_submit(
+            retry_config,
+            name=name,
+            kind=kind,
+            ttl_seconds=ttl_seconds,
+        )
+
+    @_admit_call
+    def save_weights_and_get_sampling_client_submit(
+        self,
+        retry_config=None,
+        *,
+        name: str | None = None,
+        kind: Literal["snapshot", "inflight"] = "snapshot",
+        ttl_seconds: int | None = None,
+    ) -> APIFuture[FiretitanSamplingClient]:
+        """Submit :meth:`save_weights_and_get_sampling_client` and return a future."""
+        kind = self._validate_sampling_client_kind(kind)
+        if kind == "snapshot":
+            prepared = self._prepare_snapshot_save(name, ttl_seconds)
+            request_id = self._get_request_id()
+
+            async def _save_and_bind() -> FiretitanSamplingClient:
+                saved = await self._save_prepared_snapshot(prepared, ttl_seconds, request_id)
+                return await asyncio.to_thread(self._sampling_client_for_snapshot, saved.path, retry_config)
+
+            return self._submit_operation(_save_and_bind())
+        prepared = self._prepare_inflight_call(name)
+        return self._submit_operation(
+            self._inflight_and_get_sampling_client(
+                prepared,
+                retry_config=retry_config,
+                ttl_seconds=ttl_seconds,
+            )
+        )
+
+    def _prepare_snapshot_save(
+        self,
+        name: str | None,
+        ttl_seconds: int | None,
+    ) -> tuple[str, SamplerCheckpointType, ExportPrecision | None, ExportRounding | None]:
+        _reject_checkpoint_ttl(ttl_seconds)
+        resolved_name = name if name is not None else f"sampler-{uuid.uuid4().hex[:8]}"
+        resolved_checkpoint_type = self._next_sampler_checkpoint_type("base" if self._lora_rank == 0 else None)
+        resolved_export_precision = resolve_export_precision(
+            checkpoint_type=resolved_checkpoint_type,
+            precision=None,
+        )
+        resolved_export_rounding = resolve_export_rounding(
+            checkpoint_type=resolved_checkpoint_type,
+            rounding=None,
+        )
+        actual_name = qualify_snapshot_name(self.session_id, resolved_name)
+        if not _CHECKPOINT_DNS_LABEL_RE.fullmatch(actual_name):
+            max_length = 63 - len(self.session_id) - 1
+            raise ValueError(
+                "Sampler snapshot name must use lowercase letters, digits, or hyphens, "
+                f"start with a letter or digit, and be at most {max_length} characters "
+                "to leave room for the session suffix."
+            )
+        self._warn_if_name_reused(actual_name, self._saved_sampler_names, "Sampler")
+        return actual_name, resolved_checkpoint_type, resolved_export_precision, resolved_export_rounding
+
+    async def _save_prepared_snapshot(
+        self,
+        prepared: tuple[str, SamplerCheckpointType, ExportPrecision | None, ExportRounding | None],
+        ttl_seconds: int | None,
+        request_id: int,
+    ) -> SaveSamplerResult:
+        (
+            actual_name,
+            resolved_checkpoint_type,
+            resolved_export_precision,
+            resolved_export_rounding,
+        ) = prepared
+        return await self._save_sampler_snapshot(
+            actual_name,
+            resolved_checkpoint_type=resolved_checkpoint_type,
+            resolved_export_precision=resolved_export_precision,
+            resolved_export_rounding=resolved_export_rounding,
+            ttl_seconds=ttl_seconds,
+            request_id=request_id,
+        )
+
+    def _save_snapshot_and_get_sampling_client(
+        self,
+        name: str | None,
+        retry_config: Any,
+        ttl_seconds: int | None,
+    ) -> FiretitanSamplingClient:
+        """Pinned snapshot behavior: save, then a sampler pinned to that snapshot."""
+        prepared = self._prepare_snapshot_save(name, ttl_seconds)
+        request_id = self._get_request_id()
+        saved = self._submit_operation(self._save_prepared_snapshot(prepared, ttl_seconds, request_id)).result()
+        return self._sampling_client_for_snapshot(saved.path, retry_config)
+
+    def _inflight_async_guard(self) -> asyncio.Lock:
+        lock = getattr(self, "_inflight_async_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._inflight_async_lock = lock
+        return lock
+
+    def _allocate_inflight_weight_version(self, minimum: int | None = None) -> int:
+        lock = getattr(self, "_inflight_version_lock", None)
+        if lock is None:
+            lock = self._inflight_version_lock = threading.Lock()
+        with lock:
+            current = getattr(self, "_inflight_weight_version", 0)
+            if minimum is not None and minimum > current:
+                current = minimum
+            version = current + 1
+            self._inflight_weight_version = version
+            return version
+
+    def _prepare_inflight_call(self, name: str | None = None) -> dict[str, Any]:
+        if name is not None:
+            raise ValueError("name is only supported with kind='snapshot'; inflight saves use auto-generated names")
+        # Inflight sampling is serverless-only; fail before saving anything on dedicated.
+        self._inflight_target_mode()
+        # Validate REST credentials before saving or publishing anything.
+        self._inflight_rest_auth_kwargs("inflight sampling")
+        save_request_id = self._get_request_id()
+        return {
+            "cache_namespace": str(uuid.uuid4()),
+            "save_request_id": save_request_id,
+        }
+
+    def _new_inflight_snapshot_name(self, version: int) -> str:
+        existing = set(getattr(self, "_saved_sampler_names", ()) or ())
+        for _ in range(16):
+            actual_name = qualify_snapshot_name(self.session_id, f"inflight-{version}-{uuid.uuid4().hex[:8]}")
+            if actual_name not in existing and _CHECKPOINT_DNS_LABEL_RE.fullmatch(actual_name):
+                return actual_name
+        raise ValueError("Could not allocate a unique inflight sampler snapshot name")
+
+    async def _publish_serverless_with_version_retry(self, model_path: str, version: int) -> int:
+        for _ in range(4):
+            try:
+                await self._publish_inflight_weights_serverless(model_path, version)
+                return version
+            except _InflightVersionConflict as exc:
+                version = self._allocate_inflight_weight_version(exc.current_weight_version)
+        await self._publish_inflight_weights_serverless(model_path, version)
+        return version
+
+    async def _inflight_and_get_sampling_client(
+        self,
+        prepared: dict[str, Any],
+        *,
+        retry_config: Any,
+        ttl_seconds: int | None,
+    ) -> FiretitanSamplingClient:
+        cache_namespace = prepared["cache_namespace"]
+        save_request_id = prepared["save_request_id"]
+        # Enter the reserved trainer turn BEFORE taking the inflight guard so
+        # concurrent submissions execute in sequence order and never deadlock
+        # holding the guard while waiting on an earlier turn.
+        async with self._take_turn(save_request_id), self._inflight_async_guard():
+            version = self._allocate_inflight_weight_version()
+            actual_name = self._new_inflight_snapshot_name(version)
+
+            # Ephemeral inflight snapshots are always full (base) exports so
+            # checkpoint retention can reclaim them without breaking an explicit chain.
+            previous_saved = getattr(self, "_sampler_checkpoint_saved", False)
+            try:
+                saved = await self._save_sampler_snapshot(
+                    actual_name,
+                    resolved_checkpoint_type="base",
+                    ttl_seconds=ttl_seconds,
+                    request_id=save_request_id,
+                    take_turn=False,
+                )
+                version = await self._publish_serverless_with_version_retry(saved.path, version)
+            finally:
+                self._sampler_checkpoint_saved = previous_saved
+
+            # TODO(yinghan): superseded ephemeral inflight-* checkpoints are reclaimed by checkpoint
+            # retention/TTL (CP default 30d) rather than deleted on publish. Follow up on eager GC once
+            # the control plane enables safe sampler checkpoint deletes (samplerDeletesEnabled) with
+            # read-pin/ownership checks, or set a shorter ttl_seconds on inflight saves.
+            return self._create_serverless_sampling_client(
+                saved.path,
+                retry_config=retry_config,
+                inflight=True,
+                cache_namespace=cache_namespace,
+                min_weight_version=version,
+            )
+
+    def _inflight_target_mode(self) -> str:
+        if self._is_serverless_training():
+            return "serverless"
+        raise NotImplementedError(
+            "save_weights_and_get_sampling_client(kind='inflight') is supported only for "
+            "serverless training; use kind='snapshot' for dedicated deployments."
+        )
+
+    def _is_serverless_training(self) -> bool:
+        if self.run_id is not None or getattr(self, "run_name", None) is not None:
+            return True
+        holder = getattr(self, "holder", None)
+        if getattr(holder, "_serverless", False):
+            return True
+        url = getattr(self, "_training_base_url", None)
+        if url is None:
+            constructor_kwargs = getattr(holder, "_constructor_kwargs", None)
+            if not constructor_kwargs or "base_url" not in constructor_kwargs:
+                return False
+            url = resolve_training_base_url(constructor_kwargs.get("base_url"))
+        return str(url).rstrip("/").endswith("/training/v1/serverless")
+
+    def _inflight_training_base_url(self) -> str:
+        url = getattr(self, "_training_base_url", None)
+        if not url:
+            holder = getattr(self, "holder", None)
+            constructor_kwargs = getattr(holder, "_constructor_kwargs", None) or {}
+            url = resolve_training_base_url(constructor_kwargs.get("base_url"))
+        return str(url).rstrip("/")
+
+    def _inflight_rest_auth_kwargs(self, operation: str) -> dict[str, Any]:
+        holder = getattr(self, "holder", None)
+        wif_auth = getattr(self, "_workload_identity_auth", None)
+        if wif_auth is None:
+            wif_auth = getattr(holder, "_workload_identity_auth", None)
+        if wif_auth is not None:
+            return {"workload_identity": wif_auth}
+        api_key = getattr(self, "_fireworks_api_key", None)
+        if not api_key or api_key.startswith("tml-"):
+            raise ValueError(
+                f"{operation} requires a Fireworks API key. "
+                "Construct FiretitanServiceClient with api_key=fw_... or set FIREWORKS_API_KEY."
+            )
+        return {"api_key": api_key}
+
+    def _inflight_additional_headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        for attr in ("_serverless_caller_headers", "_managed_additional_headers"):
+            headers.update(getattr(self, attr, None) or {})
+        if headers:
+            return headers
+        holder = getattr(self, "holder", None)
+        constructor_kwargs = getattr(holder, "_constructor_kwargs", None) or {}
+        default_headers = constructor_kwargs.get("default_headers") or {}
+        return {key: value for key, value in default_headers.items() if not _is_api_key_header(key)}
+
+    def _holder_session_id(self) -> str | None:
+        holder = getattr(self, "holder", None)
+        getter = getattr(holder, "get_session_id", None)
+        if getter is None:
+            return None
+        session_id = getter()
+        return session_id if isinstance(session_id, str) and session_id else None
+
+    def _serverless_account_and_run(self, checkpoint: str) -> tuple[str | None, str | None]:
+        run_name = getattr(self, "run_name", None)
+        account: str | None = None
+        run_id: str | None = None
+        if isinstance(run_name, str):
+            match = re.fullmatch(r"accounts/([^/]+)/trainingRuns/([^/]+)", run_name.strip("/"))
+            if match is not None:
+                account, run_id = match.group(1), match.group(2)
+        if run_id is None:
+            run_id = self.run_id
+        parts = [part for part in checkpoint.strip("/").split("/") if part]
+        if account is None and len(parts) >= 3:
+            account = parts[0]
+        if run_id is None and len(parts) >= 3 and parts[1].startswith("run-"):
+            run_id = parts[1]
+        return account, run_id
+
+    def _serverless_sampling_model_name_for(self, model_path: str, *, inflight: bool) -> str:
+        checkpoint = str(model_path).strip().strip("/").removeprefix("tinker://")
+        if not checkpoint:
+            raise ValueError("model_path must not be empty; pass base_model to sample base weights.")
+        parsed = _parse_training_session_checkpoint_path(checkpoint)
+        if parsed is not None:
+            target_account, session_id, inner = parsed
+            inner = (inner or "").strip("/")
+            parts = [part for part in inner.split("/") if part]
+            if inflight:
+                run_id = parts[1] if len(parts) >= 3 and parts[1].startswith("run-") else self.run_id
+                if not target_account or not run_id:
+                    raise ValueError(
+                        "inflight sampling requires a run-scoped checkpoint path "
+                        "<account>/<run_id>/<name>; got "
+                        f"{model_path!r}."
+                    )
+                checkpoint_path = inner if len(parts) >= 3 else f"{target_account}/{run_id}/{inner}".rstrip("/")
+            else:
+                checkpoint_path = inner
+            sampling_model_name = (
+                f"accounts/{target_account}/trainingSessions/{session_id}/checkpoints/{checkpoint_path}"
+                if checkpoint_path
+                else f"accounts/{target_account}/trainingSessions/{session_id}"
+            )
+            logger.info(f"[sampler model]: {sampling_model_name}")
+            return sampling_model_name
+        account, run_id = self._serverless_account_and_run(checkpoint)
+        session_id = self._holder_session_id()
+        if not account or not session_id:
+            raise ValueError(
+                "serverless sampling requires a resolvable Fireworks account id and a training "
+                "session; pass model_path as accounts/<account>/trainingSessions/<ts>/checkpoints/<ckpt> "
+                "to target an existing session's rollout host."
+            )
+        parts = [part for part in checkpoint.split("/") if part]
+        if inflight:
+            if not run_id:
+                raise ValueError(
+                    "inflight sampling requires a run-scoped checkpoint path "
+                    f"<account>/<run_id>/<name>; got {model_path!r}."
+                )
+            checkpoint = checkpoint if len(parts) >= 3 else f"{account}/{run_id}/{checkpoint}"
+        sampling_model_name = f"accounts/{account}/trainingSessions/{session_id}/checkpoints/{checkpoint}"
+        logger.info(f"[sampler model]: {sampling_model_name}")
+        return sampling_model_name
+
+    def _create_serverless_sampling_client(
+        self,
+        model_path: str,
+        retry_config: Any = None,
+        *,
+        inflight: bool = False,
+        cache_namespace: str | None = None,
+        min_weight_version: int | None = None,
+    ) -> FiretitanSamplingClient:
+        if retry_config is not None:
+            logger.warning("retry_config is currently ignored by FiretitanSamplingClient")
+        base_url = self._inflight_training_base_url()
+        if not base_url.endswith("/training/v1/serverless"):
+            raise ValueError(
+                "serverless sampling requires FiretitanServiceClient base_url to end with "
+                f"/training/v1/serverless; got {base_url!r}."
+            )
+        model = self._serverless_sampling_model_name_for(model_path, inflight=inflight)
+        sampler = FiretitanSamplingClient.create(
+            inference_url=base_url,
+            model=model,
+            **self._inflight_rest_auth_kwargs("serverless sampling"),
+            additional_headers=self._inflight_additional_headers(),
+            cache_namespace=cache_namespace,
+            min_weight_version=min_weight_version,
+            inflight=inflight,
+        )
+        sampler.deployment_sampler.negotiate_routing_matrix_format(
+            self.routing_matrix_format,
+            self.r3_store_id,
+            rollout_tokens_supported=self.rollout_tokens_supported,
+        )
+        return sampler
+
+    def _sampling_client_for_snapshot(self, model_path: str, retry_config: Any) -> FiretitanSamplingClient:
+        if getattr(self, "_sampler_backend", None) is not None or not self._is_serverless_training():
+            return self.create_sampling_client(model_path, retry_config=retry_config)
+        return self._create_serverless_sampling_client(model_path, retry_config=retry_config)
+
+    async def _publish_inflight_weights_serverless(self, model_path: str, version: int) -> None:
+        base_url = self._inflight_training_base_url()
+        if not base_url.endswith("/training/v1/serverless"):
+            raise ValueError(
+                "serverless inflight publication requires FiretitanServiceClient base_url to end with "
+                f"/training/v1/serverless; got {base_url!r}."
+            )
+        checkpoint = str(model_path).strip().strip("/").removeprefix("tinker://")
+        parsed = _parse_training_session_checkpoint_path(checkpoint)
+        if parsed is not None and parsed[2]:
+            checkpoint = parsed[2].strip("/")
+        session_id = self._holder_session_id()
+        if not session_id:
+            raise ValueError("serverless inflight publication requires a training session id")
+        # The gateway routes publish_inflight_weights by session_id like
+        # create_sampling_session and validates model_path ownership.
+        body = {
+            "session_id": session_id,
+            "model_path": checkpoint,
+            "weight_version": version,
+        }
+        auth = self._inflight_rest_auth_kwargs("inflight weight publication")
+        additional_headers = self._inflight_additional_headers()
+
+        def _post() -> Any:
+            with _RestClient(**auth, base_url=base_url, additional_headers=additional_headers) as rest:
+                return rest._post(INFLIGHT_PUBLISH_WEIGHTS_PATH, json=body)
+
+        response = await asyncio.to_thread(_post)
+        if response.status_code == 409:
+            current: Any = None
+            try:
+                current = json.loads(response.text).get("current_weight_version")
+            except (TypeError, ValueError, AttributeError):
+                current = None
+            if isinstance(current, int) and not isinstance(current, bool):
+                raise _InflightVersionConflict(
+                    current,
+                    f"Failed to publish inflight weights (409): {response.text}",
+                )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Failed to publish inflight weights ({response.status_code}): {response.text}")
+
     def create_sampling_client(
         self,
         model_path: str,
@@ -3337,7 +3852,11 @@ class FiretitanTrainingClient(TrainingClient):
         sampler = sampler_backend.get_sampling_client()
         sampler.deployment_sampler = sampler.deployment_sampler._copy_for_r3_binding()
         sampler.deployment_sampler._r3_binding_required = False
-        sampler.deployment_sampler.negotiate_routing_matrix_format(self.routing_matrix_format, self.r3_store_id)
+        sampler.deployment_sampler.negotiate_routing_matrix_format(
+            self.routing_matrix_format,
+            self.r3_store_id,
+            rollout_tokens_supported=self.rollout_tokens_supported,
+        )
         return sampler
 
     async def create_sampling_client_async(
@@ -4123,6 +4642,27 @@ class FiretitanServiceClient(ServiceClient):
     ) -> types.GetServerCapabilitiesResponse:
         return await ServiceClient.get_server_capabilities_async(self._server_capabilities_source())
 
+    def _custom_loss_source(self) -> ServiceClient:
+        if not hasattr(self, "holder"):
+            handle = self._managed_handle
+            if handle is None:
+                raise RuntimeError(
+                    "create_custom_loss requires an active training client in managed mode; "
+                    "call create_training_client first"
+                )
+            return handle.service_client
+        return self
+
+    def create_custom_loss(
+        self, fn: Any, input_ranks: Mapping[str, types.CustomLossInputRank]
+    ) -> APIFuture[types.LossHandle]:
+        return ServiceClient.create_custom_loss(self._custom_loss_source(), fn, input_ranks)
+
+    async def create_custom_loss_async(
+        self, fn: Any, input_ranks: Mapping[str, types.CustomLossInputRank]
+    ) -> types.LossHandle:
+        return await ServiceClient.create_custom_loss_async(self._custom_loss_source(), fn, input_ranks)
+
     @classmethod
     def from_firetitan_config(
         cls,
@@ -4726,6 +5266,10 @@ class FiretitanServiceClient(ServiceClient):
 
         response = self.holder.run_coroutine_threadsafe(_create()).result()
         model_id = response.model_id
+        if not getattr(self.holder, "_serverless", False):
+            # A dedicated trainer resets its session-scoped custom loss registry
+            # when a model is replaced; let the same loss register again.
+            self.holder._clear_custom_losses()
         self._created_training_configs.add(config_key)
         logger.info(
             "Created model %s (lora_rank=%d, training_tier=%s)",
@@ -4749,6 +5293,7 @@ class FiretitanServiceClient(ServiceClient):
             supports_target_logprob_support=getattr(response, "supports_target_logprob_support", None),
             supports_reinforce=getattr(response, "supports_reinforce", None),
             supports_score_centering=getattr(response, "supports_score_centering", None),
+            supports_custom_loss_graph=getattr(response, "supports_custom_loss_graph", False),
             supports_mc_score_centering=getattr(response, "supports_mc_score_centering", None),
             supports_topk_score_centering=getattr(response, "supports_topk_score_centering", None),
             supports_policy_importance_sampling=getattr(response, "supports_policy_importance_sampling", None),
@@ -4759,6 +5304,13 @@ class FiretitanServiceClient(ServiceClient):
         )
         training_client._wire_state = wire_state
         training_client._queue_state_logger.free_tier = run_tier is TrainingTier.FREE
+        # Serverless inflight publication needs the session's rollout-host
+        # endpoint and caller headers without reaching back into the service.
+        training_client._training_base_url = getattr(self, "_training_base_url", None)
+        training_client._serverless_caller_headers = getattr(self, "_serverless_caller_headers", None)
+        training_client._managed_additional_headers = getattr(self, "_managed_additional_headers", None)
+        training_client._fireworks_api_key = getattr(self, "_fireworks_api_key", None)
+        training_client._workload_identity_auth = getattr(self, "_workload_identity_auth", None)
         self._training_clients.append(training_client)
         return training_client
 
@@ -5189,7 +5741,9 @@ class FiretitanServiceClient(ServiceClient):
                 sampler.deployment_sampler._r3_binding_required = True
         if training_client is not None:
             sampler.deployment_sampler.negotiate_routing_matrix_format(
-                training_client.routing_matrix_format, training_client.r3_store_id
+                training_client.routing_matrix_format,
+                training_client.r3_store_id,
+                rollout_tokens_supported=bool(getattr(training_client, "rollout_tokens_supported", False)),
             )
         return sampler
 

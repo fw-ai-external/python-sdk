@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 import asyncio
 import logging
@@ -26,6 +27,11 @@ from fireworks.training.sdk._core.lib.telemetry_provider import TelemetryProvide
 from fireworks.training.sdk._core.lib.chunked_fwdbwd_helpers import combine_fwd_bwd_output_results
 from fireworks.training.sdk._core.lib.client_connection_pool_type import ClientConnectionPoolType
 from fireworks.training.sdk._core.lib.public_interfaces.api_future import APIFuture, AwaitableConcurrentFuture
+from fireworks.training.sdk._core.lib.public_interfaces.custom_loss import (
+    LossHandle,
+    run_loss_handle,
+    check_loss_inputs,
+)
 from fireworks.training.sdk._core.lib.public_interfaces.sampling_client import (
     SamplingClient,
     _load_tokenizer_from_model_info,
@@ -62,6 +68,50 @@ _SUPPORTED_CUSTOM_BACKEND_LOSS_FNS = frozenset({"cross_entropy"})
 _CUSTOM_BACKEND_LOSS_FN_BY_INPUT_TYPE: dict[Literal["logprobs"], types.LossFnType] = {
     "logprobs": "cross_entropy",
 }
+
+
+def _mask_ignored_linear_weights(linear_weights: torch.Tensor, target_tokens: types.TensorData) -> Any:
+    """Zero linear surrogate weights at ignored (negative) target positions."""
+    arr = linear_weights.numpy().copy()
+    targets = target_tokens.to_numpy().reshape(-1)
+    if targets.shape == arr.shape:
+        arr[targets < 0] = 0.0
+    return arr
+
+
+def _backward_custom_loss(
+    loss_fn: CustomLossFnV1 | LossHandle,
+    data: list[types.Datum],
+    logprobs: list[torch.Tensor],
+) -> Callable[[types.ForwardBackwardOutput], types.ForwardBackwardOutput]:
+    """Populate logprob gradients and retain only scalar metrics while the trainer runs."""
+    # torch is optional at import time (torch = None without PyTorch); enter the
+    # grad mode here rather than decorating the function at module import.
+    with torch.enable_grad():
+        if isinstance(loss_fn, LossHandle):
+            loss, metrics = run_loss_handle(loss_fn, data, logprobs)
+            loss_sum = loss.detach().item()
+            grads = (
+                torch.autograd.grad(loss, logprobs, allow_unused=True)
+                if loss.requires_grad
+                else (None,) * len(logprobs)
+            )
+            for logprob, grad in zip(logprobs, grads, strict=True):
+                logprob.grad = torch.zeros_like(logprob) if grad is None else grad.detach()
+        else:
+            loss, metrics = loss_fn(data, logprobs)
+            loss_sum = None
+            loss.backward()
+
+    def add_metrics(result: types.ForwardBackwardOutput) -> types.ForwardBackwardOutput:
+        if loss_sum is not None:
+            if "loss:sum" in result.metrics:
+                result.metrics.setdefault("surrogate_loss:sum", result.metrics["loss:sum"])
+            result.metrics["loss:sum"] = loss_sum
+        result.metrics.update(metrics)
+        return result
+
+    return add_metrics
 
 
 def _admit_call(method: Callable[..., T]) -> Callable[..., T]:
@@ -333,7 +383,7 @@ class TrainingClient(TelemetryProvider):
         self,
         data: List[types.Datum],
         loss_fn: types.LossFnType,
-        loss_fn_config: Dict[str, float] | None = None,
+        loss_fn_config: Dict[str, float | str | bool] | None = None,
     ) -> APIFuture[types.ForwardBackwardOutput]:
         """Compute forward pass without gradients.
 
@@ -419,7 +469,7 @@ class TrainingClient(TelemetryProvider):
         self,
         data: List[types.Datum],
         loss_fn: types.LossFnType,
-        loss_fn_config: Dict[str, float] | None = None,
+        loss_fn_config: Dict[str, float | str | bool] | None = None,
     ) -> APIFuture[types.ForwardBackwardOutput]:
         """Async version of forward."""
         return self.forward(data, loss_fn, loss_fn_config)
@@ -428,7 +478,7 @@ class TrainingClient(TelemetryProvider):
         self,
         data: List[types.Datum],
         loss_fn: types.LossFnType,
-        loss_fn_config: Dict[str, float] | None = None,
+        loss_fn_config: Dict[str, float | str | bool] | None = None,
     ) -> APIFuture[types.ForwardBackwardOutput]:
         """Compute forward pass and backward pass to calculate gradients.
 
@@ -466,7 +516,7 @@ class TrainingClient(TelemetryProvider):
         self,
         data: List[types.Datum],
         loss_fn: types.LossFnType,
-        loss_fn_config: Dict[str, float] | None,
+        loss_fn_config: Dict[str, float | str | bool] | None,
     ) -> APIFuture[types.ForwardBackwardOutput]:
         """Submit ordered forward/backward chunks, optionally in parallel."""
         wire_codec.check_rollout_wire_support(
@@ -560,7 +610,7 @@ class TrainingClient(TelemetryProvider):
         self,
         data: List[types.Datum],
         loss_fn: types.LossFnType,
-        loss_fn_config: Dict[str, float] | None = None,
+        loss_fn_config: Dict[str, float | str | bool] | None = None,
     ) -> APIFuture[types.ForwardBackwardOutput]:
         """Async version of forward_backward."""
         return self.forward_backward(data, loss_fn, loss_fn_config)
@@ -569,9 +619,9 @@ class TrainingClient(TelemetryProvider):
     def forward_backward_custom(
         self,
         data: List[types.Datum],
-        loss_fn: CustomLossFnV1,
+        loss_fn: CustomLossFnV1 | LossHandle,
         *,
-        loss_type_input: Literal["logprobs"] = "logprobs",
+        loss_type_input: Literal["logprobs"] | None = "logprobs",
     ) -> APIFuture[types.ForwardBackwardOutput]:
         """Compute forward/backward with a custom loss function.
 
@@ -580,7 +630,7 @@ class TrainingClient(TelemetryProvider):
 
         Args:
         - `data`: List of training data samples
-        - `loss_fn`: Custom loss function that takes (data, logprobs) and returns (loss, metrics)
+        - `loss_fn`: A session loss handle or a callable taking (data, logprobs) and returning (loss, metrics)
         - `loss_type_input`: Input space for `loss_fn`. Currently the only supported value is `"logprobs"`.
 
         Returns:
@@ -612,21 +662,29 @@ class TrainingClient(TelemetryProvider):
     async def forward_backward_custom_async(
         self,
         data: List[types.Datum],
-        loss_fn: CustomLossFnV1,
+        loss_fn: CustomLossFnV1 | LossHandle,
         *,
-        loss_type_input: Literal["logprobs"] = "logprobs",
+        loss_type_input: Literal["logprobs"] | None = "logprobs",
     ) -> APIFuture[types.ForwardBackwardOutput]:
         """Async version of forward_backward_custom."""
         if torch is None:
             raise ImportError("PyTorch is not installed. Cannot run custom forward_backward.")
 
+        if loss_type_input is None:
+            loss_type_input = "logprobs"
         if loss_type_input not in _CUSTOM_BACKEND_LOSS_FN_BY_INPUT_TYPE:
             supported = ", ".join(sorted(_CUSTOM_BACKEND_LOSS_FN_BY_INPUT_TYPE))
             raise ValueError(f"Unsupported loss_type_input={loss_type_input!r}. Supported values are: {supported}")
 
         surrogate_loss_fn = _CUSTOM_BACKEND_LOSS_FN_BY_INPUT_TYPE[loss_type_input]
 
-        forward_data = self._get_custom_loss_forward_data(data, surrogate_loss_fn)
+        if isinstance(loss_fn, LossHandle):
+            self._validate_loss_handle(loss_fn, data)
+            if loss_fn.loss_id is not None:
+                return await self.forward_backward_async(data, "custom", {"loss_id": loss_fn.loss_id})
+        forward_data = self._get_custom_loss_forward_data(
+            data, surrogate_loss_fn, targets_only=isinstance(loss_fn, LossHandle)
+        )
 
         # First do a forward pass and get logprobs
         forward_future = await self.forward_async(
@@ -643,9 +701,7 @@ class TrainingClient(TelemetryProvider):
             logprob = logprob.clone().detach().requires_grad_(True)
             logprobs_list.append(logprob)
 
-        # Now apply user-provided function
-        loss, metrics = loss_fn(data, logprobs_list)
-        loss.backward()
+        add_metrics = _backward_custom_loss(loss_fn, data, logprobs_list)
         grads = []
         for logprob in logprobs_list:
             if logprob.grad is None:
@@ -654,11 +710,18 @@ class TrainingClient(TelemetryProvider):
 
         linear_loss_data = []
         for datum, grad in zip(data, grads, strict=True):
+            linear_weights = -grad.detach().to(dtype=torch.float32).reshape(-1).cpu()
+            target_tokens = datum.loss_fn_inputs["target_tokens"]
             loss_fn_inputs: Any = {
-                "target_tokens": datum.loss_fn_inputs["target_tokens"],
+                "target_tokens": target_tokens,
                 # Backend CE is L = sum(-logprobs * weights), so to backpropagate a
-                # client-side custom loss C(logprobs) we must send weights = -dC/dlogprobs.
-                "weights": -grad,
+                # client-side custom loss C(logprobs) we must send weights = -dC/dlogprobs
+                # with ignored (negative) target positions masked to zero.
+                "weights": types.TensorData(
+                    data=_mask_ignored_linear_weights(linear_weights, target_tokens),
+                    dtype="float32",
+                    shape=list(grad.shape),
+                ),
             }
             linear_loss_data.append(
                 types.Datum(
@@ -674,21 +737,19 @@ class TrainingClient(TelemetryProvider):
             None,
         )
 
-        # We need to slightly modify the future to add the custom metrics, so we use _CombinedAPIFuture
-        # to transform the future.
-        def add_custom_metrics(
-            results: List[types.ForwardBackwardOutput],
-        ) -> types.ForwardBackwardOutput:
-            result = results[0]  # Single result
-            result.metrics.update(metrics)
-            return result
+        return _CombinedAPIFuture([backward_future], lambda results: add_metrics(results[0]), self.holder)
 
-        return _CombinedAPIFuture([backward_future], add_custom_metrics, self.holder)
+    def _validate_loss_handle(self, handle: LossHandle, data: List[types.Datum]) -> None:
+        if handle.session_id != self.holder.get_session_id():
+            raise ValueError("LossHandle belongs to a different session")
+        check_loss_inputs(handle, data)
 
     def _get_custom_loss_forward_data(
         self,
         data: List[types.Datum],
         surrogate_loss_fn: types.LossFnType,
+        *,
+        targets_only: bool = False,
     ) -> List[types.Datum]:
         assert surrogate_loss_fn in _SUPPORTED_CUSTOM_BACKEND_LOSS_FNS, (
             "forward_backward_custom_async should validate surrogate_loss_fn before "
@@ -702,20 +763,25 @@ class TrainingClient(TelemetryProvider):
                 raise ValueError("target_tokens must be provided when using cross_entropy")
 
             unexpected_keys = sorted(set(datum.loss_fn_inputs) - {"target_tokens", "weights"})
-            if unexpected_keys:
+            if unexpected_keys and not targets_only:
                 raise ValueError(
                     "forward_backward_custom only supports loss_fn_inputs keys "
                     "{'target_tokens', 'weights'}; "
                     f"found unexpected keys: {unexpected_keys}"
                 )
 
-            if "weights" in datum.loss_fn_inputs:
+            if not targets_only and "weights" in datum.loss_fn_inputs:
                 forward_data.append(datum)
                 continue
 
-            forward_loss_fn_inputs = dict(datum.loss_fn_inputs)
+            forward_loss_fn_inputs = {"target_tokens": target_tokens}
+            weight_count = (
+                math.prod(target_tokens.shape)
+                if target_tokens.shape is not None
+                else len(target_tokens.data)
+            )
             forward_loss_fn_inputs["weights"] = types.TensorData(
-                data=[0.0] * len(target_tokens.data),
+                data=[0.0] * weight_count,
                 dtype="float32",
                 shape=target_tokens.shape,
             )

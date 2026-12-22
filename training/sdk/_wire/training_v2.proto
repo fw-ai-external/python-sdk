@@ -10,7 +10,8 @@
 //                             save_weights, save_weights_for_sampler, load_weights,
 //                             load_adapter, unload_model, get_info, weight_sync
 //     X-Fireworks-Request-Id  retrieve_future
-//     X-Fireworks-Training-Session  create_model, session_heartbeat, telemetry
+//     X-Fireworks-Training-Session  create_model, create_custom_loss,
+//                             session_heartbeat, telemetry
 //   The API gateway authenticates the caller, checks that the caller's account
 //   owns what those headers name, and forwards the body untouched. It reads
 //   no training body (see below). The engine does no authentication: it trusts
@@ -68,9 +69,12 @@ enum DType {
 
 message Tensor {
   DType dtype = 1;
-  // Empty means one dimension holding every element.
+  // Empty means one dimension holding every element, unless is_scalar is set.
   repeated int64 shape = 2;
   bytes data = 3;
+  // True when shape is explicitly empty (0D scalar with one element), not a
+  // one-dimensional tensor whose shape was omitted.
+  bool is_scalar = 4;
 }
 
 // ---------------------------------------------------------------- inputs
@@ -162,6 +166,49 @@ message TrainingRequest {
   // and forward_backward: an unknown or empty name is a 400 (literal_error).
   string loss_fn = 3;
   map<string, ConfigValue> loss_fn_config = 4;
+}
+
+// ---------------------------------------------------------------- custom loss
+
+// A tensor input a custom loss graph reads: "target", "weight", "advantages"
+// or another loss_fn_inputs key. inputs[0].name is always "logprobs" (rank 1
+// [T] or 2 [T, K]); rank 0 inputs are scalar 0D tensors (shape=[] encoded via
+// Tensor.is_scalar=true).
+message CustomLossInput {
+  string name = 1;
+  int32 rank = 2;
+}
+
+// One node of a custom loss graph. Arguments name earlier nodes or inputs;
+// kwargs carry JSON-safe constants.
+message CustomLossNode {
+  // "placeholder", "call_function", "call_method" or "output".
+  string op = 1;
+  string name = 2;
+  // The called function, method or attribute, for call_function and
+  // call_method (empty for placeholder and output).
+  string target = 3;
+  repeated ConfigValue args = 4;
+  map<string, ConfigValue> kwargs = 5;
+}
+
+message CustomLossGraph {
+  // 1, the only format today.
+  int32 format = 1;
+  repeated CustomLossNode nodes = 2;
+}
+
+// POST /api/v2/create_custom_loss (session in X-Fireworks-Training-Session).
+// Answers directly, not as a future.
+message CreateCustomLossRequest {
+  int64 custom_loss_seq_id = 1;
+  string name = 2;
+  repeated CustomLossInput inputs = 3;
+  CustomLossGraph graph = 4;
+}
+
+message CreateCustomLossResponse {
+  string loss_id = 1;
 }
 
 // ---------------------------------------------------------------- sessions
@@ -271,6 +318,7 @@ message LossCapabilities {
   optional bool supports_score_centering = 3;
   optional bool supports_policy_importance_sampling = 4;
   optional bool supports_mc_score_centering = 6;
+  optional bool supports_custom_loss_graph = 7;
   reserved 5;  // retired top-K score centering
   reserved "supports_topk_score_centering";
 }
@@ -472,6 +520,7 @@ message ServerCapabilities {
   optional int64 internal_seq_len = 3;
   int64 seq_len_alignment = 4;
   optional int64 seq_len_min = 5;
+  optional bool supports_custom_loss_graph = 6;
 }
 
 message Checkpoint {

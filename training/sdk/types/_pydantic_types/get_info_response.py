@@ -27,6 +27,8 @@ class GetInfoResponse(BaseModel):
     model_data: ModelData
     """Detailed metadata about the model."""
 
+    supports_custom_loss_graph: bool = False
+
     model_id: ModelID
     """Unique identifier for the model."""
 

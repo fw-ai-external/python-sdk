@@ -27,10 +27,12 @@ __all__ = [
     "decode_checkpoint_list",
     "decode_create_session",
     "decode_future_result",
+    "decode_create_custom_loss",
     "decode_get_info",
     "decode_server_capabilities",
     "decode_tensor",
     "decode_training_result",
+    "encode_create_custom_loss",
     "encode_create_model",
     "encode_create_session",
     "encode_load_adapter",
@@ -123,15 +125,62 @@ def check_training_data(data: Sequence[types.Datum]) -> None:
 # ---------------------------------------------------------------- tensors
 
 
+_MAX_SPARSE_DENSE_ELEMENTS = 64 * 1024 * 1024
+
+
+def _validate_sparse_csr(tensor: types.TensorData) -> tuple[int, int] | None:
+    """Validate CSR metadata without allocating a dense copy; return (rows, cols) if sparse."""
+    crow, col = tensor.sparse_crow_indices, tensor.sparse_col_indices
+    if crow is None and col is None:
+        return None
+    shape = tensor.shape
+    if crow is None or col is None or shape is None or len(shape) != 2:
+        raise V2UnsupportedError("Malformed sparse CSR TensorData: sparse tensors must be 2-D with both index arrays")
+    rows, cols = int(shape[0]), int(shape[1])
+    if rows < 0 or cols < 0 or rows * cols > _MAX_SPARSE_DENSE_ELEMENTS:
+        raise V2UnsupportedError(
+            f"Sparse CSR TensorData dense size {rows}x{cols} exceeds v2 limit ({_MAX_SPARSE_DENSE_ELEMENTS} elements)"
+        )
+    values_len = int(tensor._numpy.size)
+    crow_arr = np.asarray(crow, dtype=np.int64)
+    col_arr = np.asarray(col, dtype=np.int64)
+    if (
+        crow_arr.ndim != 1
+        or col_arr.ndim != 1
+        or len(crow_arr) != rows + 1
+        or len(col_arr) != values_len
+        or int(crow_arr[0]) != 0
+        or int(crow_arr[-1]) != values_len
+        or bool((np.diff(crow_arr) < 0).any())
+    ):
+        raise V2UnsupportedError("Malformed sparse CSR TensorData: inconsistent row pointers or column indices")
+    if col_arr.size and (int(col_arr.min()) < 0 or int(col_arr.max()) >= cols):
+        raise V2UnsupportedError("Malformed sparse CSR TensorData: column index out of range")
+    return rows, cols
+
+
+def _dense_tensor(tensor: types.TensorData) -> types.TensorData:
+    """Return a dense TensorData; sparse CSR tensors are expanded vectorized for v2."""
+    dims = _validate_sparse_csr(tensor)
+    if dims is None:
+        return tensor
+    rows, cols = dims
+    crow_arr = np.asarray(tensor.sparse_crow_indices, dtype=np.int64)
+    col_arr = np.asarray(tensor.sparse_col_indices, dtype=np.int64)
+    values = np.asarray(tensor._numpy).reshape(-1)
+    dense = np.zeros((rows, cols), dtype=values.dtype)
+    if values.size:
+        row_idx = np.repeat(np.arange(rows, dtype=np.int64), np.diff(crow_arr))
+        # Match torch.sparse_csr_tensor().to_dense(): duplicate entries in a column sum.
+        np.add.at(dense, (row_idx, col_arr), values)
+    return types.TensorData(data=dense, dtype=tensor.dtype, shape=[rows, cols])
+
+
 def _wire_dtype(tensor: types.TensorData) -> tuple[int, np.dtype[Any]]:
-    """The wire dtype of a tensor v2 can carry: dense, int64 or float32."""
+    """The wire dtype of a tensor v2 can carry: int64 or float32 (sparse CSR is validated without expanding)."""
     if not isinstance(tensor, types.TensorData):
         raise TypeError(f"Expected TensorData, got {type(tensor).__name__}")
-    if tensor.sparse_crow_indices is not None or tensor.sparse_col_indices is not None:
-        raise V2UnsupportedError(
-            "Sparse CSR TensorData is not supported by this trainer; pass a dense tensor "
-            "(TensorData.from_numpy / from_torch of the dense array)"
-        )
+    _validate_sparse_csr(tensor)
     entry = _TENSOR_DTYPES.get(tensor.dtype)
     if entry is None:
         raise ValueError(f"Unsupported tensor dtype {tensor.dtype!r}; expected 'int64' or 'float32'")
@@ -182,7 +231,9 @@ def _refuse_nonfinite_tensor_as_v1(tensor: types.TensorData) -> None:
 
 def encode_tensor(tensor: types.TensorData, out: pb.Tensor) -> None:
     """Write ``tensor``'s numpy buffer into ``out`` as little-endian bytes."""
+    tensor = _dense_tensor(tensor)
     wire_dtype_enum, wire_dtype = _wire_dtype(tensor)
+    out.is_scalar = tensor.shape is not None and len(tensor.shape) == 0
     out.dtype = wire_dtype_enum  # type: ignore[assignment]
     # An unset shape means one dimension holding every element, which is what
     # a shapeless TensorData has always meant.
@@ -201,7 +252,7 @@ def decode_tensor(tensor: pb.Tensor, *, name: str = "tensor") -> types.TensorDat
     if len(data) % wire_dtype.itemsize:
         raise ValueError(f"{name}: {len(data)} bytes is not a whole number of {public_dtype} elements")
     array = np.frombuffer(data, dtype=wire_dtype)
-    shape = [int(dim) for dim in tensor.shape] or None
+    shape = [] if tensor.is_scalar else list(tensor.shape) or None
     if shape is not None and math.prod(shape) != array.size:
         raise ValueError(f"{name}: shape {shape} does not match {array.size} elements")
     return types.TensorData(data=array, dtype=public_dtype, shape=shape)
@@ -454,6 +505,28 @@ def encode_telemetry(batch: types.TelemetryBatch) -> pb.TelemetryRequest:
     return request
 
 
+def encode_create_custom_loss(
+    custom_loss_seq_id: int, name: str, inputs: Sequence[types.CustomLossInput], graph: types.CustomLossGraph
+) -> pb.CreateCustomLossRequest:
+    request = pb.CreateCustomLossRequest(custom_loss_seq_id=custom_loss_seq_id, name=name)
+    for item in inputs:
+        request.inputs.add(name=item.name, rank=item.rank)
+    request.graph.format = graph.format
+    for node in graph.nodes:
+        out = request.graph.nodes.add(op=node.op, name=node.name, target=node.target)
+        for index, arg in enumerate(node.args):
+            _encode_config_value(f"{node.name}.args[{index}]", arg, out.args.add())
+        for key, value in node.kwargs.items():
+            _encode_config_value(f"{node.name}.{key}", value, out.kwargs[key])
+    return request
+
+
+def decode_create_custom_loss(response: pb.CreateCustomLossResponse) -> types.CreateCustomLossResponse:
+    if not response.loss_id:
+        raise ValueError("create_custom_loss returned an empty loss_id")
+    return types.CreateCustomLossResponse(loss_id=response.loss_id)
+
+
 def encode_create_model(
     *,
     model_seq_id: int,
@@ -490,6 +563,7 @@ def encode_create_model(
 def decode_get_info(message: pb.GetInfoResponse) -> types.GetInfoResponse:
     return types.GetInfoResponse(
         type="get_info",
+        supports_custom_loss_graph=message.loss_capabilities.supports_custom_loss_graph,
         model_id=message.model_id,
         model_name=message.model_name or None,
         is_lora=message.is_lora if message.HasField("is_lora") else None,
@@ -506,6 +580,7 @@ def decode_get_info(message: pb.GetInfoResponse) -> types.GetInfoResponse:
 def decode_server_capabilities(message: pb.ServerCapabilities) -> types.GetServerCapabilitiesResponse:
     max_length = message.max_request_seq_len if message.HasField("max_request_seq_len") else None
     return types.GetServerCapabilitiesResponse(
+        supports_custom_loss_graph=message.supports_custom_loss_graph,
         supported_models=[
             types.SupportedModel(model_name=name, max_context_length=max_length) for name in message.supported_models
         ]
@@ -672,6 +747,7 @@ def _create_model_payload(result: pb.CreateModelResult, headers: Mapping[str, st
         "supports_score_centering",
         "supports_policy_importance_sampling",
         "supports_mc_score_centering",
+        "supports_custom_loss_graph",
     ):
         if capabilities.HasField(field):
             payload[field] = getattr(capabilities, field)

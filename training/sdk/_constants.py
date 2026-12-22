@@ -62,6 +62,17 @@ SLOW_POLL_INTERVAL_S: float = 10.0
 POLL_LOG_HEARTBEAT_S: float = 60.0
 """How often to emit a heartbeat log line while polling."""
 
+# -- Inflight sampling --------------------------------------------------------
+
+INFLIGHT_MIN_WEIGHT_VERSION_HEADER = "Fireworks-Min-Weight-Version"
+"""Minimum inflight weight version a completion request requires."""
+
+INFLIGHT_SAMPLING_HEADER = "Fireworks-Inflight-Sampling"
+"""Marks a completion request as targeting shared inflight weights."""
+
+INFLIGHT_PUBLISH_WEIGHTS_PATH = "/api/v1/publish_inflight_weights"
+"""Serverless endpoint that publishes ephemeral inflight sampler weights."""
+
 # -- Low-level HTTP request timeouts ------------------------------------------
 
 HTTP_READ_TIMEOUT_S: int = 30

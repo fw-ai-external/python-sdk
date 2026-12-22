@@ -117,12 +117,37 @@ def test_tensor_decode_rejects_inconsistent_bytes():
         codec.decode_tensor(pb.Tensor(dtype=pb.DTYPE_INT64, shape=[3], data=b"\x00" * 16))
 
 
-def test_sparse_tensor_is_rejected():
+def test_sparse_tensor_is_densified_for_v2():
     tensor = types.TensorData(
         data=[1.0, 2.0], dtype="float32", shape=[2, 4], sparse_crow_indices=[0, 1, 2], sparse_col_indices=[1, 3]
     )
-    with pytest.raises(codec.V2UnsupportedError, match="dense"):
-        codec.encode_tensor(tensor, pb.Tensor())
+    encoded = pb.Tensor()
+    codec.encode_tensor(tensor, encoded)
+    dense = codec.decode_tensor(encoded)
+    assert dense.shape == [2, 4]
+    assert dense.data == [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]
+    with pytest.raises(codec.V2UnsupportedError, match="Malformed sparse CSR"):
+        codec.encode_tensor(
+            types.TensorData(
+                data=[1.0], dtype="float32", shape=[2, 2], sparse_crow_indices=[0, 1], sparse_col_indices=[5]
+            ),
+            pb.Tensor(),
+        )
+
+
+def test_sparse_tensor_duplicate_columns_sum_when_densified():
+    tensor = types.TensorData(
+        data=[0.25, -0.25, 1.5],
+        dtype="float32",
+        shape=[1, 2],
+        sparse_crow_indices=[0, 3],
+        sparse_col_indices=[0, 0, 1],
+    )
+    encoded = pb.Tensor()
+    codec.encode_tensor(tensor, encoded)
+    dense = codec.decode_tensor(encoded)
+    assert dense.shape == [1, 2]
+    assert dense.data == [0.0, 1.5]
 
 
 def test_training_request_carries_tokens_references_and_config_without_ids():
@@ -761,6 +786,9 @@ class FakeV2Trainer:
             return proto_response(pb.CreateSessionResponse(session_id="sess-1"))
         if operation in ("session_heartbeat", "telemetry"):
             return proto_response(pb.SessionHeartbeatResponse())
+        if operation == "create_custom_loss":
+            pb.CreateCustomLossRequest.FromString(body)
+            return proto_response(pb.CreateCustomLossResponse(loss_id="loss-1"))
         if operation == "get_server_capabilities":
             return proto_response(pb.ServerCapabilities(supported_models=["test/model"], max_request_seq_len=8192))
         if operation == "list_checkpoints":
@@ -889,6 +917,28 @@ def _fb_datum(tokens: list[int]) -> types.Datum:
             "weights": types.TensorData(data=np.ones(len(tokens), np.float32), dtype="float32"),
         },
     )
+
+
+def test_custom_loss_runs_in_one_v2_request(connect: Callable[..., FiretitanServiceClient]) -> None:
+    trainer = FakeV2Trainer()
+    service = connect(trainer)
+    client = service.create_training_client("test/model", lora_rank=0)
+    trainer.calls.clear()
+    handle = service.create_custom_loss(
+        lambda logprobs, scale: (-(logprobs * scale).sum(), {}), {"logprobs": 1, "scale": 0}
+    ).result(timeout=10)
+    datum = _fb_datum([1, 2])
+    datum.loss_fn_inputs["scale"] = types.TensorData(data=[2.0], dtype="float32", shape=[])
+    client.forward_backward_custom([datum], handle).result(timeout=10)
+
+    assert [op for op, _, _ in trainer.calls] == ["create_custom_loss", "forward_backward"]
+    _, headers, body = trainer.calls[0]
+    assert headers[transport.TRAINING_SESSION_HEADER.lower()] == "sess-1"
+    assert pb.CreateCustomLossRequest.FromString(body).inputs[0].name == "logprobs"
+    request = pb.TrainingRequest.FromString(trainer.calls[1][2])
+    assert request.loss_fn == "custom"
+    assert request.loss_fn_config["loss_id"].string_value == "loss-1"
+    assert request.data[0].loss_fn_inputs["scale"].is_scalar
 
 
 def test_v2_trainer_routes_every_call_by_header(connect):
@@ -1336,23 +1386,23 @@ def test_v2_trainer_rejects_unsupported_inputs_before_reserving_sequence(connect
     trainer = FakeV2Trainer()
     service = connect(trainer, parallel=parallel)
     client = service.create_training_client("test/model")
-    sparse = _fb_datum([1, 2])
-    sparse.loss_fn_inputs["weights"] = types.TensorData(
-        data=[1.0], dtype="float32", shape=[1, 2], sparse_crow_indices=[0, 1], sparse_col_indices=[1]
-    )
     asset = _fb_datum([1, 2])
     asset.model_input.chunks.append(
         types.ImageAssetPointerChunk(format="png", location="gs://b/i.png", expected_tokens=1)
     )
-    for datum, message in [(sparse, "dense tensor"), (asset, "image_asset_pointer input chunks")]:
-        with pytest.raises(codec.V2UnsupportedError, match=message):
-            client.forward_backward([datum], "cross_entropy")
+    with pytest.raises(codec.V2UnsupportedError, match="image_asset_pointer input chunks"):
+        client.forward_backward([asset], "cross_entropy")
     with pytest.raises(codec.V2UnsupportedError, match="logprobs only"):
         client.forward_projection([_fb_datum([1])])
-    # Nothing was reserved: the next call still gets sequence ID 1.
+    sparse = _fb_datum([1, 2])
+    sparse.loss_fn_inputs["weights"] = types.TensorData(
+        data=[1.0], dtype="float32", shape=[1, 2], sparse_crow_indices=[0, 1], sparse_col_indices=[1]
+    )
+    # Sparse 2-D inputs (e.g. from Datum's auto-CSR conversion) are densified for v2.
+    client.forward_backward([sparse], "cross_entropy").result(timeout=10)
     client.forward_backward([_fb_datum([1])], "cross_entropy").result(timeout=10)
-    body = next(body for op, _, body in trainer.calls if op == "forward_backward")
-    assert pb.TrainingRequest.FromString(body).seq_id == 1
+    seq_ids = [pb.TrainingRequest.FromString(body).seq_id for op, _, body in trainer.calls if op == "forward_backward"]
+    assert seq_ids == [1, 2]
 
 
 def test_wire_input_check_runs_before_a_caller_reserves_a_sequence_id(connect):
@@ -1919,3 +1969,69 @@ def test_training_client_rollout_tokens_shares_seq_id_with_save_and_optim_step(c
     assert fb_req.data[0].rollout_tokens.length == 5
     assert fb_req.data[0].HasField("advantage")
     assert fb_req.data[0].advantage == pytest.approx(1.25)
+
+
+def test_rollout_tokens_supported_capability_and_batch_metadata_validation(connect):
+    from fireworks.training.sdk.routing import (
+        RoutingReferences,
+        validate_rollout_tokens_batch,
+        validate_rollout_tokens_references,
+    )
+
+    trainer = FakeV2Trainer(supports_rollout_tokens_references=True)
+    service = connect(trainer)
+    client = service.create_lora_training_client("test/model", rank=8)
+    assert client.rollout_tokens_supported is True
+
+    # v1 downgrade or missing r3_store_id disables rollout_tokens_supported.
+    client._trainer_wire()._select("v1", "test rollback")
+    assert client.rollout_tokens_supported is False
+    client._trainer_wire()._select("v2", "test restore")
+    assert client.rollout_tokens_supported is True
+    orig_store = client.r3_store_id
+    client.r3_store_id = None
+    assert client.rollout_tokens_supported is False
+    client.r3_store_id = orig_store
+
+    # Conflicting metadata for the same (store_id, file_id) within a single ref or across datums is rejected.
+    conflicting = RoutingReferences(
+        length=4,
+        files=(
+            {
+                "store_id": "store-a",
+                "file_id": "00000000-0000-0000-0000-000000000001",
+                "format": "parquet_v1",
+                "row_count": 4,
+                "expires_at": 1_900_000_000,
+            },
+            {
+                "store_id": "store-a",
+                "file_id": "00000000-0000-0000-0000-000000000001",
+                "format": "parquet_v1",
+                "row_count": 5,
+                "expires_at": 1_900_000_000,
+            },
+        ),
+        spans=(
+            {"file_index": 0, "file_row_start": 0, "input_token_start": 0, "count": 2},
+            {"file_index": 1, "file_row_start": 2, "input_token_start": 2, "count": 2},
+        ),
+    )
+    with pytest.raises(ValueError, match="Conflicting metadata"):
+        validate_rollout_tokens_references(conflicting, store_id="store-a")
+
+    ref_a = _rollout_refs(5, store_id="store-a")
+    ref_b = _rollout_refs(5, store_id="store-a")
+    ref_b["files"][0]["expires_at"] = 1_900_000_001
+    with pytest.raises(ValueError, match="Conflicting metadata across datums"):
+        validate_rollout_tokens_batch([ref_a, ref_b], store_id="store-a")
+    with pytest.raises(ValueError, match="Conflicting metadata across datums"):
+        client.forward_backward(
+            [
+                types.Datum(model_input=types.ModelInput.from_rollout_tokens(ref_a), advantage=1.0),
+                types.Datum(model_input=types.ModelInput.from_rollout_tokens(ref_b), advantage=1.0),
+            ],
+            "importance_sampling",
+        )
+    with pytest.raises(ValueError, match="expired or within min_ttl_seconds"):
+        validate_rollout_tokens_batch([ref_a], store_id="store-a", now=1_900_000_000 - 10, min_ttl_seconds=60)

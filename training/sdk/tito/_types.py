@@ -630,6 +630,7 @@ _MALFORMED_TOOL_CALL_REASONS = frozenset(
     {
         "tool_missing_name",
         "tool_unknown_name",
+        "tool_invalid_json",
         "tool_arguments_invalid_json",
         "tool_arguments_not_object",
     }

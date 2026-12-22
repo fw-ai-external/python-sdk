@@ -1832,10 +1832,12 @@ class _TrajectoryCore:
             )
         internal_fields = (
             "additional_headers_snapshot",
+            "include_rollout_tokens",
             "logical_request_id",
             "max_seq_len",
             "n",
             "echo",
+            "rollout_tokens_format",
             "stop",
             "prompt",
             "stream",

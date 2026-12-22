@@ -262,6 +262,9 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
         self._sample_backoff_until: float | None = None
         self._sample_dispatch_semaphore: asyncio.Semaphore = asyncio.Semaphore(400)
         self._sample_dispatch_throttled_semaphore: asyncio.Semaphore = asyncio.Semaphore(10)
+        # Created losses by LossHandle.key; None while the first upload is in flight.
+        self._custom_loss_keys: dict[str, types.LossHandle | None] = {}
+        self._custom_loss_seq_counter = 0
         self._training_client_lock: threading.Lock = threading.Lock()
         self._telemetry: Telemetry | None = None
         # One endpoint, one Training API version. A dedicated endpoint is one
@@ -642,6 +645,36 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
         if getattr(self, "_serverless", False):
             return WireState("Serverless training model")
         return self.session_wire_state
+
+    def _register_custom_loss(self, handle: types.LossHandle) -> types.LossHandle | None:
+        """Reserve this graph for the session, or return the handle it already created."""
+        key = handle.key
+        with self._training_client_lock:
+            if key in self._custom_loss_keys:
+                created = self._custom_loss_keys[key]
+                if created is None:
+                    raise ValueError(f"Custom loss {handle.name!r} is still being created in this session")
+                return created
+            self._custom_loss_keys[key] = None
+            return None
+
+    def _store_custom_loss(self, handle: types.LossHandle) -> None:
+        with self._training_client_lock:
+            self._custom_loss_keys[handle.key] = handle
+
+    def _unregister_custom_loss(self, handle: types.LossHandle) -> None:
+        with self._training_client_lock:
+            self._custom_loss_keys.pop(handle.key, None)
+
+    def _clear_custom_losses(self) -> None:
+        with self._training_client_lock:
+            self._custom_loss_keys.clear()
+
+    def allocate_custom_loss_seq_id(self) -> int:
+        with self._training_client_lock:
+            seq_id = self._custom_loss_seq_counter
+            self._custom_loss_seq_counter += 1
+            return seq_id
 
     def get_session_id(self) -> str:
         assert self._session_id is not None, "session_id is unavailable on a session-less client (REST-only)"

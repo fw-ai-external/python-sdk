@@ -7,6 +7,8 @@ __all__ = ["CreateModelResponse"]
 
 
 class CreateModelResponse(BaseModel):
+    supports_custom_loss_graph: bool = False
+
     model_id: ModelID
 
     type: Literal["create_model"] = "create_model"
