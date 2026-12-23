@@ -29,7 +29,7 @@ import logging
 import warnings
 import threading
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, Callable, Optional, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, Callable, Optional, NamedTuple, get_args
 from contextlib import nullcontext, asynccontextmanager
 from dataclasses import asdict, fields, replace, dataclass, is_dataclass
 from collections.abc import Mapping, Sequence, AsyncGenerator
@@ -2082,18 +2082,30 @@ class FiretitanTrainingClient(TrainingClient):
         self,
         loss_fn: types.LossFnType,
         loss_fn_config: dict[str, float | str | bool] | None = None,
+        *,
+        require_known_loss: bool = False,
     ) -> None:
         """Raise ``ValueError`` if this trainer cannot run ``loss_fn`` with ``loss_fn_config``.
 
-        ``forward_backward`` runs the same check; call this at startup to fail before collecting rollouts.
+        ``forward_backward`` runs the same capability check; call this at startup before collecting rollouts.
+        Set ``require_known_loss=True`` to catch misspelled loss names against this SDK's known loss names.
+        By default, names added by newer trainers are permitted for forward compatibility.
         """
-        self._validate_loss_capabilities(loss_fn, loss_fn_config)
+        self._validate_loss_capabilities(loss_fn, loss_fn_config, require_known_loss=require_known_loss)
 
     def _validate_loss_capabilities(
         self,
         loss_fn: types.LossFnType,
         loss_fn_config: dict[str, float | str | bool] | None,
+        *,
+        require_known_loss: bool = False,
     ) -> str | None:
+        if not isinstance(loss_fn, str):
+            raise TypeError("loss_fn must be a string")
+        if require_known_loss:
+            known_losses = get_args(types.LossFnType)
+            if loss_fn not in known_losses:
+                raise ValueError(f"Unknown SDK loss_fn={loss_fn!r}. Known names are: {', '.join(known_losses)}")
         config = loss_fn_config or {}
         support = _target_logprob_support(loss_fn_config)
         if support == "sampling_support" and not getattr(self, "supports_target_logprob_support", False):

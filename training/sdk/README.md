@@ -36,6 +36,19 @@ Increasing `http_timeout` does not extend task or service deadlines.
 When upgrading, remove the former fixed or adaptive controller arguments and
 backend admission flag. Recreate sampler handles with the new SDK on both ends.
 
+## Validate loss names before a training run
+
+When a loss is selected from a configuration file, optionally validate it before submitting training requests:
+
+```python
+client.validate_loss_capabilities(loss_fn, loss_fn_config, require_known_loss=True)
+```
+
+This checks the loss names known to the installed SDK as well as advertised trainer capabilities. Leave
+`require_known_loss` at its default of `False` when a newer trainer serves a loss name the SDK does not yet list.
+A rejected training request can invalidate the ordered request sequence for the model, so catch input mistakes
+before submitting the request.
+
 ## Tinker compatibility and extensions
 
 Inherited behavior remains the same (`forward`, `forward_backward_custom`, `optim_step`, `save_state`, `load_state_with_optimizer`).
