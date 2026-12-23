@@ -9,7 +9,7 @@ import decimal
 import logging
 import datetime
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 import httpx
 import numpy as np
@@ -1379,6 +1379,38 @@ def test_finite_float_inputs_encode_unchanged():
     assert request.loss_fn_config["x"].float_value == 1e300
     optim = codec.encode_optim_step(seq_id=1, optim_params=types.AdamParams(learning_rate=0.0, eps=1e-300))
     assert optim.adam_params.eps == 1e-300
+
+
+@pytest.mark.parametrize("trainer_type", [FakeV2Trainer, FakePythonTrainer])
+@pytest.mark.parametrize("method", ["forward", "forward_backward"])
+def test_non_string_loss_rejected_before_reserving_sequence(connect, trainer_type, method):
+    trainer = trainer_type()
+    client = connect(trainer).create_training_client("test/model")
+    with pytest.raises(TypeError, match="loss_fn must be a string"):
+        getattr(client, method)([_fb_datum([1])], 42)
+    assert client._request_id_counter == 0
+    client.forward_backward([_fb_datum([2])], "cross_entropy").result(timeout=10)
+    if isinstance(trainer, FakeV2Trainer):
+        bodies = [pb.TrainingRequest.FromString(body) for op, _, body in trainer.calls if op == "forward_backward"]
+        assert [body.seq_id for body in bodies] == [1]
+    else:
+        assert [body["seq_id"] for op, body in trainer.v1_calls if op == "forward_backward"] == [1]
+
+
+def test_known_loss_preflight_is_opt_in_and_preserves_sequence(connect):
+    trainer = FakeV2Trainer()
+    client = connect(trainer).create_training_client("test/model")
+    with pytest.raises(ValueError, match="Unknown SDK loss_fn=.*cross_entropyy"):
+        client.validate_loss_capabilities(cast(types.LossFnType, "cross_entropyy"), require_known_loss=True)
+    assert client._request_id_counter == 0
+    client.validate_loss_capabilities("cross_entropy", require_known_loss=True)
+    # A newer server may support names this SDK does not list yet.
+    future_loss = cast(types.LossFnType, "loss_added_later")
+    client.validate_loss_capabilities(future_loss)
+    client.forward_backward([_fb_datum([1])], future_loss).result(timeout=10)
+    client.forward_backward([_fb_datum([2])], "cross_entropy").result(timeout=10)
+    bodies = [pb.TrainingRequest.FromString(body) for op, _, body in trainer.calls if op == "forward_backward"]
+    assert [(body.seq_id, body.loss_fn) for body in bodies] == [(1, "loss_added_later"), (2, "cross_entropy")]
 
 
 @pytest.mark.parametrize("parallel", [True, False])
