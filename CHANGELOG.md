@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.50 (2026-12-26)
+
+Full Changelog: [v1.2.49...v1.2.50](https://github.com/fw-ai-external/python-sdk/compare/v1.2.49...v1.2.50)
+
+### Bug Fixes
+* **training-sdk:** harden server-side custom loss graphs: fall back to local execution only when the trainer does not support graphs, reject non-finite loss, metrics and gradients in the local fallback, use float32 logprobs, pass `max_retries=0` to `create_custom_loss`, and coalesce concurrent registrations.
+
 ## 1.2.49 (2026-12-22)
 
 Full Changelog: [v1.2.48...v1.2.49](https://github.com/fw-ai-external/python-sdk/compare/v1.2.48...v1.2.49)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import json
 import time
+import asyncio
 import logging
 import dataclasses
 from typing import TYPE_CHECKING, Any, Mapping
@@ -40,23 +41,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CUSTOM_LOSS_UNSUPPORTED = "does not support server-side custom loss graphs"
+# The trainer router's own answer for a route it does not serve (FastAPI's
+# ``{"detail": ...}`` shape, also used by the Rust coordinator's fallback).
+_ROUTE_MISS_DETAIL = {404: "not found", 405: "method not allowed", 415: "unsupported media type"}
 
 
-def _custom_loss_graphs_unsupported(exc: APIStatusError) -> bool:
-    """Whether a create_custom_loss error means the trainer has no graph support.
-
-    A 400 carrying the trainer's own validation message is explicit. 404/405/415
-    count only when the body is a trainer error document (JSON), so a proxy or
-    ingress error page does not silently and permanently downgrade the client.
-    """
-    text = f"{exc} {getattr(exc, 'body', '')}".lower()
-    if exc.status_code == 400:
-        return _CUSTOM_LOSS_UNSUPPORTED in text
-    if exc.status_code not in (404, 405, 415):
-        return False
+def _error_body(exc: APIStatusError) -> object:
     body = getattr(exc, "body", None)
     if isinstance(body, (dict, list)):
-        return True
+        return body
     candidates = [body]
     response = getattr(exc, "response", None)
     if response is not None:
@@ -67,10 +60,31 @@ def _custom_loss_graphs_unsupported(exc: APIStatusError) -> bool:
     for candidate in candidates:
         if isinstance(candidate, str) and candidate.strip():
             try:
-                return isinstance(json.loads(candidate), (dict, list))
+                return json.loads(candidate)
             except ValueError:
                 continue
-    return False
+    return None
+
+
+def _custom_loss_graphs_unsupported(exc: APIStatusError) -> bool:
+    """Whether a create_custom_loss error means the trainer has no graph support.
+
+    A 400 carrying the trainer's own validation message is explicit. A 404/405/415
+    counts only when it is the trainer router's route-miss document. Gateway errors
+    (an ``error`` envelope for a missing trainer, or a ``create_custom_loss: ...``
+    detail for an expired session), proxy pages and other real 404s must reach the
+    caller instead of permanently downgrading the loss to the client-side fallback.
+    """
+    if exc.status_code == 400:
+        return _CUSTOM_LOSS_UNSUPPORTED in f"{exc} {getattr(exc, 'body', '')}".lower()
+    expected = _ROUTE_MISS_DETAIL.get(exc.status_code)
+    if expected is None:
+        return False
+    body = _error_body(exc)
+    if not isinstance(body, dict) or "error" in body:
+        return False
+    detail = body.get("detail")
+    return isinstance(detail, str) and detail.strip().lower() == expected
 
 
 class ServiceClient(TelemetryProvider):
@@ -150,6 +164,7 @@ class ServiceClient(TelemetryProvider):
                             request,
                             wire_pb.CreateCustomLossResponse,
                             session_id=handle.session_id,
+                            max_retries=0,
                         )
                 except APIStatusError as exc:
                     if _custom_loss_graphs_unsupported(exc):
@@ -166,17 +181,32 @@ class ServiceClient(TelemetryProvider):
 
         async def register() -> LossHandle:
             # The trainer answers a repeated graph with its existing loss_id, so
-            # creating the same loss again in this session returns the same handle.
-            created = self.holder._register_custom_loss(handle)
-            if created is not None:
-                return created
+            # creating the same loss again in this session returns the same handle;
+            # concurrent creators await the first creator's upload.
+            future, owner = self.holder._register_custom_loss(handle)
+            while not owner:
+                shared = asyncio.wrap_future(future)
+                # A waiter cancelled before the creator settles would otherwise leave
+                # the shared failure unretrieved on garbage collection.
+                shared.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+                # asyncio.wait raises only when this caller is cancelled, and never
+                # cancels the shared upload for the other callers.
+                await asyncio.wait([shared])
+                if not shared.cancelled():
+                    return shared.result()
+                # The creator was cancelled; take over the upload or join a newer one.
+                future, owner = self.holder._register_custom_loss(handle)
             try:
                 result = await upload()
-            except BaseException:
+            except BaseException as exc:
                 # A failed or cancelled upload must not prevent retrying this graph.
-                self.holder._unregister_custom_loss(handle)
+                self.holder._unregister_custom_loss(future, handle)
+                if isinstance(exc, asyncio.CancelledError):
+                    future.cancel()
+                else:
+                    future.set_exception(exc)
                 raise
-            self.holder._store_custom_loss(result)
+            future.set_result(result)
             return result
 
         return self.holder.run_coroutine_threadsafe(register())

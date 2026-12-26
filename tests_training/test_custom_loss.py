@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import math
 import asyncio
 import threading
@@ -12,6 +13,7 @@ from unittest.mock import Mock, AsyncMock, patch
 from concurrent.futures import Future
 
 import httpx
+import numpy as np
 import torch
 import pytest
 import torch.nn.functional as F
@@ -20,6 +22,7 @@ from fireworks.training import sdk
 from fireworks.training.sdk import types
 from fireworks.training.sdk._wire import codec, training_v2_pb2 as pb
 from fireworks.training.sdk._wire.negotiation import WireState
+from fireworks.training.sdk._core.lib.public_interfaces import training_client as training_client_module
 from fireworks.training.sdk._core.lib.internal_client_holder import InternalClientHolder
 from fireworks.training.sdk._core.lib.public_interfaces.api_future import AwaitableConcurrentFuture
 from fireworks.training.sdk._core.lib.public_interfaces.custom_loss import _encode_arg
@@ -258,6 +261,8 @@ def test_upload_and_single_pass(service: sdk.FiretitanServiceClient) -> None:
     assert http.post.call_args.args == ("/api/v2/create_custom_loss",)
     assert http.post.call_args.kwargs["options"]["headers"]["X-Fireworks-Training-Session"] == "s"
     assert pb.CreateCustomLossRequest.FromString(http.post.call_args.kwargs["body"]).custom_loss_seq_id == 0
+    # execute_with_retries owns retries; the HTTP client must not multiply them.
+    assert http.post.call_args.kwargs["options"]["max_retries"] == 0
     # Creating the same loss again returns the existing handle without another upload.
     assert service.create_custom_loss(weighted, {"scale": 0, "logprobs": 1}).result() == handle
     http.post.assert_called_once()
@@ -282,9 +287,20 @@ def test_invalid_graph_is_not_a_fallback(service: sdk.FiretitanServiceClient) ->
     assert http.post.await_count == 2
 
 
-@pytest.mark.parametrize("status", [400, 404, 405, 415, 422])
-def test_upload_errors(service: sdk.FiretitanServiceClient, status: int, caplog: pytest.LogCaptureFixture) -> None:
-    content = b'{"detail":"not found"}' if status in (404, 405, 415) else b""
+@pytest.mark.parametrize(
+    ("status", "content"),
+    [
+        (400, b""),
+        # The trainer router's route miss: a trainer that predates create_custom_loss.
+        (404, b'{"detail":"Not Found"}'),
+        (405, b'{"detail":"Method Not Allowed"}'),
+        (415, b'{"detail":"Unsupported Media Type"}'),
+        (422, b""),
+    ],
+)
+def test_upload_errors(
+    service: sdk.FiretitanServiceClient, status: int, content: bytes, caplog: pytest.LogCaptureFixture
+) -> None:
     with service.holder.aclient(None) as http:
         response = httpx.Response(status, content=content, request=httpx.Request("POST", "https://example.org"))
         http.post.side_effect = sdk.APIStatusError(
@@ -298,6 +314,39 @@ def test_upload_errors(service: sdk.FiretitanServiceClient, status: int, caplog:
         with caplog.at_level("WARNING"):
             assert future.result().loss_id is None
         assert "client-side fallback" in caplog.text
+
+
+def test_route_miss_from_protobuf_trainer_falls_back(service: sdk.FiretitanServiceClient) -> None:
+    # The Rust coordinator answers an unserved /api/v2 route with a protobuf Error.
+    with service.holder.aclient(None) as http:
+        http.post.side_effect = sdk.APIStatusError(
+            "not found",
+            httpx.Response(404, request=httpx.Request("POST", "https://example.org")),
+            {"detail": "Not Found"},
+        )
+    assert service.create_custom_loss(weighted, {"logprobs": 1, "scale": 0}).result().loss_id is None
+
+
+@pytest.mark.parametrize(
+    ("body", "content"),
+    [
+        # Serverless gateway: invalidated or expired session (protobuf Error decoded to a dict).
+        ({"detail": "create_custom_loss: session or run not found or not accessible"}, b""),
+        # Dedicated gateway: the trainer job is gone (JSON error envelope).
+        (None, b'{"error":{"message":"rlor trainer job not found","code":404}}'),
+        # Any other JSON 404 is a real error, not a missing route.
+        ({"detail": "Model m not found"}, b""),
+    ],
+)
+def test_gateway_404_is_not_a_fallback(service: sdk.FiretitanServiceClient, body: Any, content: bytes) -> None:
+    with service.holder.aclient(None) as http:
+        response = httpx.Response(404, content=content, request=httpx.Request("POST", "https://example.org"))
+        http.post.side_effect = sdk.APIStatusError("gateway 404", response, body)
+    for _ in range(2):
+        with pytest.raises(sdk.APIStatusError, match="gateway 404"):
+            service.create_custom_loss(weighted, {"logprobs": 1, "scale": 0}).result()
+    # Nothing was cached: the second call reached the gateway again.
+    assert http.post.await_count == 2
 
 
 def test_non_json_404_does_not_fall_back(service: sdk.FiretitanServiceClient) -> None:
@@ -490,3 +539,314 @@ def test_local_fallback_masks_ignored_targets_and_handles_sparse_2d_targets(
     )
     with pytest.raises(codec.V2UnsupportedError, match="exceeds v2 limit"):
         codec.encode_tensor(huge_sparse, pb.Tensor())
+
+
+def run_local(
+    service: sdk.FiretitanServiceClient, fn: Any, logprobs: list[float]
+) -> tuple[sdk.FiretitanTrainingClient, list[sdk.Datum], types.LossHandle]:
+    service.holder._wire_state = WireState(wire="v1")
+    handle = service.create_custom_loss(fn, {"logprobs": 1}).result()
+    client = sdk.FiretitanTrainingClient(service.holder, 0, "m")
+    data = [sdk.Datum(sdk.ModelInput.from_ints([1] * len(logprobs)), {"target_tokens": [2] * len(logprobs)})]
+    outputs = [{"logprobs": sdk.TensorData(logprobs, "float32")}]
+    client.forward = Mock(return_value=completed(sdk.ForwardBackwardOutput("test", outputs)))
+    client.forward_backward = Mock(return_value=completed(sdk.ForwardBackwardOutput("test", [], {"loss:sum": 1.0})))
+    return client, data, handle
+
+
+def inf_grad(logprobs: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    # Finite loss (0.0) with +inf gradient.
+    return torch.sqrt(logprobs - logprobs.detach()).sum(), {}
+
+
+def inf_metric(logprobs: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    return -logprobs.sum(), {"custom/ratio:sum": logprobs.sum() / 0.0}
+
+
+def inf_loss(logprobs: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    return torch.log(logprobs - logprobs).sum(), {}
+
+
+@pytest.mark.parametrize(
+    ("fn", "error"),
+    [(inf_grad, "non-finite gradients"), (inf_metric, "non-finite metric"), (inf_loss, "non-finite loss")],
+)
+def test_local_fallback_rejects_non_finite(service: sdk.FiretitanServiceClient, fn: Any, error: str) -> None:
+    client, data, handle = run_local(service, fn, [-1.0])
+    with pytest.raises(ValueError, match=error):
+        client.forward_backward_custom(data, handle)
+    client.forward_backward.assert_not_called()
+
+
+def test_local_fallback_evaluates_float32_logprobs(service: sdk.FiretitanServiceClient) -> None:
+    def neg_sum(logprobs: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return -logprobs.sum(), {}
+
+    client, data, handle = run_local(service, neg_sum, [-1.0, -2.0])
+    seen: list[torch.dtype] = []
+    real = training_client_module.run_loss_handle
+
+    def spy(handle: Any, data: Any, logprobs: list[torch.Tensor]) -> Any:
+        seen.extend(t.dtype for t in logprobs)
+        return real(handle, data, logprobs)
+
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        with patch.object(training_client_module, "run_loss_handle", spy):
+            client.forward_backward_custom(data, handle).result()
+            precomputed = sdk.ForwardBackwardOutput("test", [{"logprobs": sdk.TensorData([-1.0, -2.0], "float32")}])
+            client.forward_backward_custom(data, handle, precomputed_forward=precomputed).result()
+    finally:
+        torch.set_default_dtype(default)
+    assert seen == [torch.float32, torch.float32]
+
+
+def run_bounded(coro: Any) -> Any:
+    """Run a concurrency scenario, failing instead of hanging if it deadlocks."""
+
+    async def bounded() -> Any:
+        return await asyncio.wait_for(coro, timeout=5)
+
+    return asyncio.run(bounded())
+
+
+def blocking_upload(service: sdk.FiretitanServiceClient, result: Any = "id") -> asyncio.Event:
+    """Make create_custom_loss return its coroutine and its uploads wait for the event.
+
+    ``result`` is the loss_id to answer, or an exception to raise.
+    """
+    service.holder.run_coroutine_threadsafe = lambda coro: coro
+    release = asyncio.Event()
+
+    async def post(*_: Any, **__: Any) -> httpx.Response:
+        await release.wait()
+        if isinstance(result, BaseException):
+            raise result
+        return httpx.Response(
+            200,
+            content=pb.CreateCustomLossResponse(loss_id=result).SerializeToString(),
+            headers={"content-type": "application/x-protobuf"},
+        )
+
+    with service.holder.aclient(None) as http:
+        http.post.side_effect = post
+    return release
+
+
+def test_concurrent_creates_share_one_upload(service: sdk.FiretitanServiceClient) -> None:
+    async def main() -> list[types.LossHandle]:
+        release = blocking_upload(service)
+        tasks = [
+            asyncio.ensure_future(service.create_custom_loss(weighted, {"logprobs": 1, "scale": 0})) for _ in range(3)
+        ]
+        await asyncio.sleep(0)
+        release.set()
+        return await asyncio.gather(*tasks)
+
+    handles = run_bounded(main())
+    assert [h.loss_id for h in handles] == ["id"] * 3
+    with service.holder.aclient(None) as http:
+        assert http.post.await_count == 1
+
+
+def test_concurrent_creates_share_failure_then_retry(service: sdk.FiretitanServiceClient) -> None:
+    error = sdk.APIStatusError(
+        "invalid graph", httpx.Response(400, request=httpx.Request("POST", "https://example.org")), None
+    )
+
+    async def main() -> list[Any]:
+        release = blocking_upload(service, error)
+        tasks = [
+            asyncio.ensure_future(service.create_custom_loss(weighted, {"logprobs": 1, "scale": 0})) for _ in range(2)
+        ]
+        await asyncio.sleep(0)
+        release.set()
+        return await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert run_bounded(main()) == [error, error]
+    with service.holder.aclient(None) as http:
+        assert http.post.await_count == 1
+    # The failed reservation was released, so a later call uploads again.
+    run_bounded(main())
+    assert http.post.await_count == 2
+
+
+def test_upload_finishing_after_reset_does_not_repopulate(service: sdk.FiretitanServiceClient) -> None:
+    holder = service.holder
+    submit = holder.run_coroutine_threadsafe
+
+    async def main() -> tuple[types.LossHandle, types.LossHandle]:
+        release = blocking_upload(service, "id")
+        pending = asyncio.ensure_future(service.create_custom_loss(weighted, {"logprobs": 1, "scale": 0}))
+        await asyncio.sleep(0)
+        # unload_model / a new dedicated model resets the cache mid-upload.
+        holder._clear_custom_losses()
+        release.set()
+        late = await pending
+        # The late result did not repopulate the cache: creating again re-uploads.
+        assert holder._custom_loss_keys == {}
+        fresh = await service.create_custom_loss(weighted, {"logprobs": 1, "scale": 0})
+        return late, fresh
+
+    late, fresh = run_bounded(main())
+    holder.run_coroutine_threadsafe = submit
+    with holder.aclient(None) as http:
+        assert http.post.await_count == 2
+    assert late.loss_id == fresh.loss_id == "id"
+    assert set(holder._custom_loss_keys) == {fresh.key}
+
+
+def test_unloading_another_model_keeps_handle_valid(service: sdk.FiretitanServiceClient) -> None:
+    # The trainer keeps a session's losses until its last model goes away, so
+    # unloading a reference model must not invalidate the policy's handle.
+    holder = service.holder
+    with holder.aclient(None) as http:
+        http.post.return_value = httpx.Response(
+            200,
+            content=pb.CreateCustomLossResponse(loss_id="id").SerializeToString(),
+            headers={"content-type": "application/x-protobuf"},
+        )
+    handle = service.create_custom_loss(weighted, {"logprobs": 1, "scale": 0}).result()
+    policy = sdk.FiretitanTrainingClient(holder, 0, "policy")
+    reference = sdk.FiretitanTrainingClient(holder, 1, "reference")
+    reference._submit_on_wire = AsyncMock()
+    unloaded = types.UnloadModelResponse(model_id="reference")
+    with patch("fireworks.training.sdk.client._APIFuture") as api_future:
+        api_future.return_value.result_async = AsyncMock(return_value=unloaded)
+        assert reference.unload_model().result() == unloaded
+    assert holder._custom_loss_keys == {}
+    policy.forward_backward = Mock()
+    data = [sdk.Datum(sdk.ModelInput.from_ints([1]), {"target_tokens": [2], "scale": torch.tensor(2.0)})]
+    assert policy.forward_backward_custom(data, handle) is policy.forward_backward.return_value
+    policy.forward_backward.assert_called_once_with(data, "custom", {"loss_id": "id"})
+
+
+def test_local_fallback_masks_ignored_targets_before_finiteness(service: sdk.FiretitanServiceClient) -> None:
+    def ignored_inf(logprobs: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        # sqrt'(0) is +inf only at the first position; the rest is linear.
+        return torch.sqrt(logprobs[:1] - logprobs[:1].detach()).sum() - logprobs[1:].sum(), {}
+
+    client, data, handle = run_local(service, ignored_inf, [-1.0, -2.0])
+    # A reversed NumPy view still masks the ignored target (PyTorch rejects negative strides).
+    ignored = [sdk.Datum(data[0].model_input, {"target_tokens": np.array([2, -100], dtype=np.int64)[::-1]})]
+    client.forward_backward_custom(ignored, handle).result()
+    assert client.forward_backward.call_args.args[0][0].loss_fn_inputs["weights"].data == [0.0, 1.0]
+    # The same non-finite derivative on a trained target is still rejected.
+    client.forward_backward.reset_mock()
+    with pytest.raises(ValueError, match="non-finite gradients"):
+        client.forward_backward_custom(data, handle)
+    client.forward_backward.assert_not_called()
+
+
+def create_task(service: sdk.FiretitanServiceClient) -> asyncio.Future[types.LossHandle]:
+    return asyncio.ensure_future(service.create_custom_loss(weighted, {"logprobs": 1, "scale": 0}))
+
+
+def test_cancelled_creator_hands_upload_to_waiter(service: sdk.FiretitanServiceClient) -> None:
+    async def main() -> types.LossHandle:
+        release = blocking_upload(service)
+        creator, waiter = create_task(service), create_task(service)
+        await asyncio.sleep(0)
+        creator.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await creator
+        return await waiter
+
+    assert run_bounded(main()).loss_id == "id"
+    with service.holder.aclient(None) as http:
+        # The cancelled creator's request, then the waiter's own upload.
+        assert http.post.await_count == 2
+    assert service.holder._custom_loss_keys[weighted_key(service)].result().loss_id == "id"
+
+
+def test_cancelled_waiter_leaves_shared_upload_running(service: sdk.FiretitanServiceClient) -> None:
+    async def main() -> types.LossHandle:
+        release = blocking_upload(service)
+        creator, waiter = create_task(service), create_task(service)
+        await asyncio.sleep(0)
+        waiter.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        return await creator
+
+    assert run_bounded(main()).loss_id == "id"
+    with service.holder.aclient(None) as http:
+        assert http.post.await_count == 1
+    assert service.holder._custom_loss_keys[weighted_key(service)].result().loss_id == "id"
+
+
+def test_cancelled_waiter_does_not_leave_unretrieved_failure(service: sdk.FiretitanServiceClient) -> None:
+    async def main() -> list[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        seen: list[dict[str, Any]] = []
+        loop.set_exception_handler(lambda _loop, context: seen.append(context))
+        release = blocking_upload(service, result=RuntimeError("upload failed"))
+        creator, waiter = create_task(service), create_task(service)
+        await asyncio.sleep(0)
+        waiter.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        with pytest.raises(RuntimeError, match="upload failed"):
+            await creator
+        del waiter
+        gc.collect()
+        await asyncio.sleep(0)
+        return seen
+
+    seen = run_bounded(main())
+    assert not [context for context in seen if "never retrieved" in context.get("message", "")]
+
+
+def test_cancelling_creator_and_waiter_together_stops_both(service: sdk.FiretitanServiceClient) -> None:
+    async def main() -> None:
+        blocking_upload(service)
+        tasks = [create_task(service), create_task(service)]
+        await asyncio.sleep(0)
+        for task in tasks:
+            task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert all(isinstance(r, asyncio.CancelledError) for r in results)
+
+    run_bounded(main())
+    with service.holder.aclient(None) as http:
+        # The waiter honored its own cancellation instead of taking over the upload.
+        assert http.post.await_count == 1
+    assert service.holder._custom_loss_keys == {}
+
+
+def test_cancel_and_reset_during_upload(service: sdk.FiretitanServiceClient) -> None:
+    holder = service.holder
+
+    async def main() -> tuple[types.LossHandle, types.LossHandle]:
+        release = blocking_upload(service)
+        creator, waiter = create_task(service), create_task(service)
+        await asyncio.sleep(0)
+        holder._clear_custom_losses()
+        newer = create_task(service)
+        await asyncio.sleep(0)
+        # Cancelling the pre-reset creator must not release the newer reservation.
+        creator.cancel()
+        await asyncio.sleep(0)
+        assert weighted_key(service) in holder._custom_loss_keys
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await creator
+        return await waiter, await newer
+
+    first, second = run_bounded(main())
+    assert first.loss_id == second.loss_id == "id"
+    with holder.aclient(None) as http:
+        # Pre-reset creator (cancelled), the newer creator; the waiter joined the newer upload.
+        assert http.post.await_count == 2
+    assert len(holder._custom_loss_keys) == 1
+
+
+def weighted_key(service: sdk.FiretitanServiceClient) -> str:
+    return sdk.trace_loss(weighted, {"logprobs": 1, "scale": 0}, service.holder.get_session_id()).key

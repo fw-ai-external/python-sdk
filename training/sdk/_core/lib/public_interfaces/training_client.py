@@ -79,6 +79,18 @@ def _mask_ignored_linear_weights(linear_weights: torch.Tensor, target_tokens: ty
     return arr
 
 
+def _mask_ignored_grad(grad: torch.Tensor, datum: types.Datum) -> torch.Tensor:
+    """Zero a logprob gradient at ignored (negative) targets, as the trainer does."""
+    target_tokens = datum.loss_fn_inputs.get("target_tokens")
+    if target_tokens is None:
+        return grad
+    targets = target_tokens.to_numpy().reshape(-1)
+    if targets.size != grad.numel():
+        return grad
+    ignored = torch.as_tensor(targets < 0, device=grad.device)
+    return grad.masked_fill(ignored.reshape(grad.shape), 0.0)
+
+
 def _backward_custom_loss(
     loss_fn: CustomLossFnV1 | LossHandle,
     data: list[types.Datum],
@@ -96,8 +108,20 @@ def _backward_custom_loss(
                 if loss.requires_grad
                 else (None,) * len(logprobs)
             )
+            # Match the trainer: zero ignored targets, then reject non-finite values
+            # before any backward is submitted.
+            grads = [
+                None if grad is None else _mask_ignored_grad(grad.detach(), datum)
+                for datum, grad in zip(data, grads, strict=True)
+            ]
+            if not math.isfinite(loss_sum):
+                raise ValueError("Custom loss returned a non-finite loss")
+            if any(not math.isfinite(value) for value in metrics.values()):
+                raise ValueError("Custom loss returned a non-finite metric")
+            if any(grad is not None and not bool(torch.isfinite(grad).all().item()) for grad in grads):
+                raise ValueError("Custom loss produced non-finite gradients")
             for logprob, grad in zip(logprobs, grads, strict=True):
-                logprob.grad = torch.zeros_like(logprob) if grad is None else grad.detach()
+                logprob.grad = torch.zeros_like(logprob) if grad is None else grad
         else:
             loss, metrics = loss_fn(data, logprobs)
             loss_sum = None
@@ -695,7 +719,11 @@ class TrainingClient(TelemetryProvider):
         forward_result = await forward_future.result_async()
         logprobs_list = []
         for out in forward_result.loss_fn_outputs:
-            logprob = torch.tensor(out["logprobs"].data)
+            # The trainer evaluates a LossHandle in float32 whatever torch's default dtype;
+            # legacy callables keep torch.tensor's default-dtype inference.
+            logprob = torch.tensor(
+                out["logprobs"].data, dtype=torch.float32 if isinstance(loss_fn, LossHandle) else None
+            )
             if out["logprobs"].shape is not None:
                 logprob = logprob.reshape(out["logprobs"].shape)
             logprob = logprob.clone().detach().requires_grad_(True)

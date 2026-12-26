@@ -262,8 +262,8 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
         self._sample_backoff_until: float | None = None
         self._sample_dispatch_semaphore: asyncio.Semaphore = asyncio.Semaphore(400)
         self._sample_dispatch_throttled_semaphore: asyncio.Semaphore = asyncio.Semaphore(10)
-        # Created losses by LossHandle.key; None while the first upload is in flight.
-        self._custom_loss_keys: dict[str, types.LossHandle | None] = {}
+        # Created losses by LossHandle.key; concurrent creators share one pending future.
+        self._custom_loss_keys: dict[str, ConcurrentFuture[types.LossHandle]] = {}
         self._custom_loss_seq_counter = 0
         self._training_client_lock: threading.Lock = threading.Lock()
         self._telemetry: Telemetry | None = None
@@ -646,27 +646,31 @@ class InternalClientHolder(AsyncTrainingClientProvider, TelemetryProvider):
             return WireState("Serverless training model")
         return self.session_wire_state
 
-    def _register_custom_loss(self, handle: types.LossHandle) -> types.LossHandle | None:
-        """Reserve this graph for the session, or return the handle it already created."""
+    def _register_custom_loss(self, handle: types.LossHandle) -> tuple[ConcurrentFuture[types.LossHandle], bool]:
+        """Return this graph's future in the session and whether the caller must upload it."""
         key = handle.key
         with self._training_client_lock:
-            if key in self._custom_loss_keys:
-                created = self._custom_loss_keys[key]
-                if created is None:
-                    raise ValueError(f"Custom loss {handle.name!r} is still being created in this session")
-                return created
-            self._custom_loss_keys[key] = None
-            return None
+            existing = self._custom_loss_keys.get(key)
+            if existing is not None and not existing.cancelled():
+                return existing, False
+            future: ConcurrentFuture[types.LossHandle] = ConcurrentFuture()
+            self._custom_loss_keys[key] = future
+            return future, True
 
-    def _store_custom_loss(self, handle: types.LossHandle) -> None:
+    def _unregister_custom_loss(self, future: ConcurrentFuture[types.LossHandle], handle: types.LossHandle) -> None:
+        """Release a failed reservation unless a reset already replaced it."""
         with self._training_client_lock:
-            self._custom_loss_keys[handle.key] = handle
-
-    def _unregister_custom_loss(self, handle: types.LossHandle) -> None:
-        with self._training_client_lock:
-            self._custom_loss_keys.pop(handle.key, None)
+            if self._custom_loss_keys.get(handle.key) is future:
+                self._custom_loss_keys.pop(handle.key)
 
     def _clear_custom_losses(self) -> None:
+        """Forget cached losses when the trainer may have reset its session registry.
+
+        Only the local dedup cache is cleared: existing handles stay usable, and the
+        trainer rejects a loss_id it no longer knows. An upload still in flight
+        resolves its own future, which is no longer in the cache, so it cannot
+        repopulate it.
+        """
         with self._training_client_lock:
             self._custom_loss_keys.clear()
 
