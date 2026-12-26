@@ -170,6 +170,7 @@ class _CreateModelResponse(types.CreateModelResponse):
     # callers then fall back to probing the model. See supports_router_replay
     # on FiretitanTrainingClient.
     supports_router_replay: bool | None = None
+    supports_custom_loss_graph: bool | None = None
     supports_target_logprob_support: bool | None = None
     supports_reinforce: bool | None = None
     supports_score_centering: bool | None = None
@@ -1225,7 +1226,7 @@ def _create_base_only_training_client(
         supports_target_logprob_support=getattr(response, "supports_target_logprob_support", None),
         supports_reinforce=getattr(response, "supports_reinforce", None),
         supports_score_centering=getattr(response, "supports_score_centering", None),
-        supports_custom_loss_graph=getattr(response, "supports_custom_loss_graph", False),
+        supports_custom_loss_graph=getattr(response, "supports_custom_loss_graph", None),
         supports_mc_score_centering=getattr(response, "supports_mc_score_centering", None),
         supports_topk_score_centering=getattr(response, "supports_topk_score_centering", None),
         supports_policy_importance_sampling=getattr(response, "supports_policy_importance_sampling", None),
@@ -1667,7 +1668,7 @@ class FiretitanTrainingClient(TrainingClient):
         supports_target_logprob_support: bool | None = None,
         supports_reinforce: bool | None = None,
         supports_score_centering: bool | None = None,
-        supports_custom_loss_graph: bool = False,
+        supports_custom_loss_graph: bool | None = None,
         supports_mc_score_centering: bool | None = None,
         supports_topk_score_centering: bool | None = None,
         supports_policy_importance_sampling: bool | None = None,
@@ -2737,8 +2738,10 @@ class FiretitanTrainingClient(TrainingClient):
                     f"datum {index} has {logprob_count} logprobs and "
                     f"{target_count} target tokens"
                 )
-            # Match list-based torch.tensor dtype inference without boxing values.
-            dtype = torch.get_default_dtype() if logprob_data.dtype == "float32" else torch.int64
+            # Match list-based torch.tensor dtype inference without boxing values; the
+            # trainer evaluates a LossHandle in float32 whatever torch's default dtype.
+            float_dtype = torch.float32 if isinstance(loss_fn, types.LossHandle) else torch.get_default_dtype()
+            dtype = float_dtype if logprob_data.dtype == "float32" else torch.int64
             logprob = torch.tensor(logprob_data._numpy.ravel(), dtype=dtype)
             if logprob_data.shape is not None:
                 try:
@@ -3139,6 +3142,36 @@ class FiretitanTrainingClient(TrainingClient):
         """Async submission with the same native future semantics as optim_step_async."""
         return self.weight_sync()
 
+    def _prepare_explicit_sampler_save(
+        self,
+        name: str,
+        *,
+        checkpoint_type: str | None = None,
+        ttl_seconds: int | None = None,
+        export_precision: ExportPrecision | None = None,
+        export_rounding: ExportRounding | None = None,
+    ) -> tuple[str, SamplerCheckpointType, ExportPrecision | None, ExportRounding | None]:
+        _reject_checkpoint_ttl(ttl_seconds)
+        resolved_checkpoint_type = self._next_sampler_checkpoint_type(checkpoint_type)
+        resolved_export_precision = resolve_export_precision(
+            checkpoint_type=resolved_checkpoint_type,
+            precision=export_precision,
+        )
+        resolved_export_rounding = resolve_export_rounding(
+            checkpoint_type=resolved_checkpoint_type,
+            rounding=export_rounding,
+        )
+        actual_name = qualify_snapshot_name(self.session_id, name)
+        if not _CHECKPOINT_DNS_LABEL_RE.fullmatch(actual_name):
+            max_length = 63 - len(self.session_id) - 1
+            raise ValueError(
+                "Sampler snapshot name must use lowercase letters, digits, or hyphens, "
+                f"start with a letter or digit, and be at most {max_length} characters "
+                "to leave room for the session suffix."
+            )
+        self._warn_if_name_reused(actual_name, self._saved_sampler_names, "Sampler")
+        return actual_name, resolved_checkpoint_type, resolved_export_precision, resolved_export_rounding
+
     @_admit_call
     def save_weights_for_sampler_ext(
         self,
@@ -3190,25 +3223,18 @@ class FiretitanTrainingClient(TrainingClient):
             identity in ``path`` and the requested snapshot name in
             ``snapshot_name``.
         """
-        _reject_checkpoint_ttl(ttl_seconds)
-        resolved_checkpoint_type = self._next_sampler_checkpoint_type(checkpoint_type)
-        resolved_export_precision = resolve_export_precision(
-            checkpoint_type=resolved_checkpoint_type,
-            precision=export_precision,
+        (
+            actual_name,
+            resolved_checkpoint_type,
+            resolved_export_precision,
+            resolved_export_rounding,
+        ) = self._prepare_explicit_sampler_save(
+            name,
+            checkpoint_type=checkpoint_type,
+            ttl_seconds=ttl_seconds,
+            export_precision=export_precision,
+            export_rounding=export_rounding,
         )
-        resolved_export_rounding = resolve_export_rounding(
-            checkpoint_type=resolved_checkpoint_type,
-            rounding=export_rounding,
-        )
-        actual_name = qualify_snapshot_name(self.session_id, name)
-        if not _CHECKPOINT_DNS_LABEL_RE.fullmatch(actual_name):
-            max_length = 63 - len(self.session_id) - 1
-            raise ValueError(
-                "Sampler snapshot name must use lowercase letters, digits, or hyphens, "
-                f"start with a letter or digit, and be at most {max_length} characters "
-                "to leave room for the session suffix."
-            )
-        self._warn_if_name_reused(actual_name, self._saved_sampler_names, "Sampler")
 
         request_id = self._get_request_id()
         return self._submit_operation(
@@ -3323,6 +3349,7 @@ class FiretitanTrainingClient(TrainingClient):
             )
             raise
 
+    @_admit_call
     def save_weights_for_sampler(
         self,
         name: str,
@@ -3333,7 +3360,12 @@ class FiretitanTrainingClient(TrainingClient):
         metadata: SamplerCheckpointMetadata | None = None,
         export_rounding: ExportRounding | None = None,
     ) -> APIFuture[types.SaveWeightsForSamplerResponse]:
-        """Save sampler weights and return a FireTitan snapshot identity.
+        """Save sampler weights and return a future for the FireTitan snapshot identity.
+
+        Submits the snapshot save on the client's ordered operation sequence
+        without blocking on completion, so callers can pipeline it behind
+        preceding operations (such as ``optim_step`` or ``save_state``) and
+        await or call ``.result()`` when needed.
 
         The returned ``path`` is not a raw storage URI. It is the public
         snapshot identity consumed by ``create_sampling_client(model_path=...)``
@@ -3349,18 +3381,33 @@ class FiretitanTrainingClient(TrainingClient):
         should be validated before promotion. ``export_rounding`` is described
         on :meth:`save_weights_for_sampler_ext`.
         """
-        save_kwargs: dict[str, Any] = {
-            "checkpoint_type": checkpoint_type,
-            "ttl_seconds": ttl_seconds,
-        }
-        if export_precision is not None:
-            save_kwargs["export_precision"] = export_precision
-        if export_rounding is not None:
-            save_kwargs["export_rounding"] = export_rounding
-        if metadata is not None:
-            save_kwargs["metadata"] = metadata
-        result = self.save_weights_for_sampler_ext(name, **save_kwargs)
-        return _ImmediateAPIFuture(types.SaveWeightsForSamplerResponse(path=result.path))
+        (
+            actual_name,
+            resolved_checkpoint_type,
+            resolved_export_precision,
+            resolved_export_rounding,
+        ) = self._prepare_explicit_sampler_save(
+            name,
+            checkpoint_type=checkpoint_type,
+            ttl_seconds=ttl_seconds,
+            export_precision=export_precision,
+            export_rounding=export_rounding,
+        )
+        request_id = self._get_request_id()
+
+        async def _save() -> types.SaveWeightsForSamplerResponse:
+            result = await self._save_sampler_snapshot(
+                actual_name,
+                resolved_checkpoint_type=resolved_checkpoint_type,
+                resolved_export_precision=resolved_export_precision,
+                resolved_export_rounding=resolved_export_rounding,
+                ttl_seconds=ttl_seconds,
+                request_id=request_id,
+                metadata=metadata,
+            )
+            return types.SaveWeightsForSamplerResponse(path=result.path)
+
+        return self._submit_operation(_save())
 
     async def save_weights_for_sampler_async(
         self,
@@ -3372,17 +3419,14 @@ class FiretitanTrainingClient(TrainingClient):
         metadata: SamplerCheckpointMetadata | None = None,
         export_rounding: ExportRounding | None = None,
     ) -> APIFuture[types.SaveWeightsForSamplerResponse]:
-        save_kwargs: dict[str, Any] = {
-            "ttl_seconds": ttl_seconds,
-            "checkpoint_type": checkpoint_type,
-        }
-        if export_precision is not None:
-            save_kwargs["export_precision"] = export_precision
-        if export_rounding is not None:
-            save_kwargs["export_rounding"] = export_rounding
-        if metadata is not None:
-            save_kwargs["metadata"] = metadata
-        return await asyncio.to_thread(self.save_weights_for_sampler, name, **save_kwargs)
+        return self.save_weights_for_sampler(
+            name,
+            ttl_seconds=ttl_seconds,
+            checkpoint_type=checkpoint_type,
+            export_precision=export_precision,
+            metadata=metadata,
+            export_rounding=export_rounding,
+        )
 
     @staticmethod
     def _validate_sampling_client_kind(kind: Any) -> str:
@@ -4642,6 +4686,22 @@ class FiretitanServiceClient(ServiceClient):
     ) -> types.GetServerCapabilitiesResponse:
         return await ServiceClient.get_server_capabilities_async(self._server_capabilities_source())
 
+    async def _custom_loss_graph_support(self) -> bool | None:
+        if not self.holder._serverless:
+            return await super()._custom_loss_graph_support()
+        # Serverless has no server-wide capability endpoint. A session's route binds one
+        # trainer, and every training client created in this session (and therefore the
+        # create_custom_loss session route) targets it; the newest non-unloading client
+        # reports that trainer's capability. None means the trainer never advertised it.
+        for client in reversed(self._training_clients):
+            if not client._unloading:
+                supported = client.supports_custom_loss_graph
+                if supported is None and getattr(getattr(client, "_wire_state", None), "wire", None) == "v1":
+                    # The model's own negotiation proved this trainer is Training API v1 only.
+                    return False
+                return supported
+        return None
+
     def _custom_loss_source(self) -> ServiceClient:
         if not hasattr(self, "holder"):
             handle = self._managed_handle
@@ -5293,7 +5353,7 @@ class FiretitanServiceClient(ServiceClient):
             supports_target_logprob_support=getattr(response, "supports_target_logprob_support", None),
             supports_reinforce=getattr(response, "supports_reinforce", None),
             supports_score_centering=getattr(response, "supports_score_centering", None),
-            supports_custom_loss_graph=getattr(response, "supports_custom_loss_graph", False),
+            supports_custom_loss_graph=getattr(response, "supports_custom_loss_graph", None),
             supports_mc_score_centering=getattr(response, "supports_mc_score_centering", None),
             supports_topk_score_centering=getattr(response, "supports_topk_score_centering", None),
             supports_policy_importance_sampling=getattr(response, "supports_policy_importance_sampling", None),

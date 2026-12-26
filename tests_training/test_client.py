@@ -2929,9 +2929,13 @@ class TestTrainingClientSamplingHelpers:
         actual_name = f"{name}-test1234"
         result = SaveSamplerResult(path=actual_name, snapshot_name=actual_name)
 
+        def run_submit(coro):
+            out = asyncio.run(coro)
+            return SimpleNamespace(result=lambda: out)
+
         with (
-            patch.object(client, "_save_sampler_snapshot", new=MagicMock(return_value=result)) as save,
-            patch.object(client, "_submit_operation", return_value=SimpleNamespace(result=lambda: result)),
+            patch.object(client, "_save_sampler_snapshot", new=AsyncMock(return_value=result)) as save,
+            patch.object(client, "_submit_operation", side_effect=run_submit),
         ):
             assert client.save_weights_for_sampler(name).result().path == actual_name
         assert save.call_args.args == (actual_name,)
@@ -2964,23 +2968,39 @@ class TestTrainingClientSamplingHelpers:
 
     def test_save_weights_for_sampler_passes_checkpoint_override(self):
         client = self._make_client()
-        with patch.object(
-            client,
-            "save_weights_for_sampler_ext",
-            return_value=SaveSamplerResult(path="raw/path", snapshot_name="step-1-test1234"),
-        ) as save_ext:
+        client.session_id = "test1234"
+        client._saved_sampler_names = set()
+        result = SaveSamplerResult(path="raw/path", snapshot_name="step-1-test1234")
+
+        def run_submit(coro):
+            out = asyncio.run(coro)
+            return SimpleNamespace(result=lambda: out)
+
+        with (
+            patch.object(client, "_save_sampler_snapshot", new=AsyncMock(return_value=result)) as save,
+            patch.object(client, "_submit_operation", side_effect=run_submit),
+        ):
             future = client.save_weights_for_sampler("step-1", checkpoint_type="base")
 
         assert future.result().path == "raw/path"
-        save_ext.assert_called_once_with("step-1", checkpoint_type="base", ttl_seconds=None)
+        assert save.call_args.args == ("step-1-test1234",)
+        assert save.call_args.kwargs["resolved_checkpoint_type"] == "base"
+        assert save.call_args.kwargs["ttl_seconds"] is None
 
     def test_save_weights_for_sampler_passes_export_precision(self):
         client = self._make_client()
-        with patch.object(
-            client,
-            "save_weights_for_sampler_ext",
-            return_value=SaveSamplerResult(path="raw/path", snapshot_name="merged-test1234"),
-        ) as save_ext:
+        client.session_id = "test1234"
+        client._saved_sampler_names = set()
+        result = SaveSamplerResult(path="raw/path", snapshot_name="merged-test1234")
+
+        def run_submit(coro):
+            out = asyncio.run(coro)
+            return SimpleNamespace(result=lambda: out)
+
+        with (
+            patch.object(client, "_save_sampler_snapshot", new=AsyncMock(return_value=result)) as save,
+            patch.object(client, "_submit_operation", side_effect=run_submit),
+        ):
             future = client.save_weights_for_sampler(
                 "merged",
                 checkpoint_type="merged_base",
@@ -2988,28 +3008,34 @@ class TestTrainingClientSamplingHelpers:
             )
 
         assert future.result().path == "raw/path"
-        save_ext.assert_called_once_with(
-            "merged",
-            checkpoint_type="merged_base",
-            ttl_seconds=None,
-            export_precision="nvfp4",
-        )
+        assert save.call_args.args == ("merged-test1234",)
+        assert save.call_args.kwargs["resolved_checkpoint_type"] == "merged_base"
+        assert save.call_args.kwargs["resolved_export_precision"] == "nvfp4"
 
     def test_save_weights_for_sampler_passes_export_rounding(self):
         client = self._make_client()
-        with patch.object(
-            client,
-            "save_weights_for_sampler_ext",
-            return_value=SaveSamplerResult(path="raw/path", snapshot_name="merged-test1234"),
-        ) as save_ext:
-            client.save_weights_for_sampler("merged", checkpoint_type="merged_base", export_rounding="nearest")
+        client.session_id = "test1234"
+        client._saved_sampler_names = set()
+        result = SaveSamplerResult(path="raw/path", snapshot_name="merged-test1234")
 
-        save_ext.assert_called_once_with(
-            "merged",
-            checkpoint_type="merged_base",
-            ttl_seconds=None,
-            export_rounding="nearest",
-        )
+        def run_submit(coro):
+            out = asyncio.run(coro)
+            return SimpleNamespace(result=lambda: out)
+
+        with (
+            patch.object(client, "_save_sampler_snapshot", new=AsyncMock(return_value=result)) as save,
+            patch.object(client, "_submit_operation", side_effect=run_submit),
+        ):
+            future = client.save_weights_for_sampler(
+                "merged",
+                checkpoint_type="merged_base",
+                export_rounding="nearest",
+            )
+
+        assert future.result().path == "raw/path"
+        assert save.call_args.args == ("merged-test1234",)
+        assert save.call_args.kwargs["resolved_checkpoint_type"] == "merged_base"
+        assert save.call_args.kwargs["resolved_export_rounding"] == "nearest"
 
     def test_save_weights_for_sampler_rejects_rounding_without_merged_base(self):
         client = self._make_client()
