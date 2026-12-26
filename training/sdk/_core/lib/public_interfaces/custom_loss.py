@@ -101,6 +101,8 @@ def trace_loss(fn: PerDatumLossFn, input_ranks: Mapping[str, types.CustomLossInp
             raise ValueError(f"{key} rank must be 0, 1 or 2")
     if input_ranks["logprobs"] == 0:
         raise ValueError("logprobs has rank 1 ([T]) or 2 ([T, K])")
+    if "target_tokens" in input_ranks and input_ranks["target_tokens"] != input_ranks["logprobs"]:
+        raise ValueError("target_tokens input rank must match logprobs")
     inputs = tuple(types.CustomLossInput(name=key, rank=input_ranks[key]) for key in params)
     try:
         graph = torch.fx.symbolic_trace(fn)
@@ -111,11 +113,14 @@ def trace_loss(fn: PerDatumLossFn, input_ranks: Mapping[str, types.CustomLossInp
     if len(graph.graph.nodes) > rules["max_nodes"]:
         raise ValueError("Too many custom loss nodes")
     inplace_positions = {"relu": 1, "relu6": 1, "silu": 1, "leaky_relu": 2, "hardtanh": 3, "threshold": 3}
+    # FX represents tensors, metadata and tuples of tensors with the same Node type.
+    metadata: set[torch.fx.Node] = set()
+    tensor_tuples: set[torch.fx.Node] = set()
     for node in graph.graph.nodes:
         target = node.target
         if len(node.name.encode()) > rules["max_name_len"]:
             raise ValueError("Custom loss node name is too long")
-        if "out" in node.kwargs or node.kwargs.get("inplace", False) is not False:
+        if node.kwargs.get("out") is not None or node.kwargs.get("inplace", False) is not False:
             raise ValueError(f"Mutating custom loss operations are unsupported in {name} node {node.name}")
         if "device" in node.kwargs and not isinstance(node.kwargs["device"], torch.fx.Node):
             raise ValueError("Custom losses cannot specify literal devices")
@@ -123,6 +128,7 @@ def trace_loss(fn: PerDatumLossFn, input_ranks: Mapping[str, types.CustomLossInp
             if target not in _function_names():
                 raise ValueError(f"{name} node {node.name} may only call supported functions, got {target}")
             target_name = _function_names()[target]
+            op = target_name.removeprefix("torch.")
             if (
                 target_name.startswith(("operator.", "math."))
                 and target_name != "operator.getitem"
@@ -153,6 +159,10 @@ def trace_loss(fn: PerDatumLossFn, input_ranks: Mapping[str, types.CustomLossInp
         elif node.op == "call_method":
             if target not in rules["allowed_methods"]:
                 raise ValueError(f"Unsupported torch.Tensor method {target!r} in {name} node {node.name}")
+            op = str(target)
+            receiver = node.args[0] if node.args else None
+            if not isinstance(receiver, torch.fx.Node) or receiver in metadata or receiver in tensor_tuples:
+                raise ValueError(f"Custom loss method {target!r} requires a tensor in {name} node {node.name}")
             if target == "to" and (
                 "device" in node.kwargs
                 or ("tensor" in node.kwargs and not isinstance(node.kwargs["tensor"], (torch.fx.Node, torch.dtype)))
@@ -163,8 +173,31 @@ def trace_loss(fn: PerDatumLossFn, input_ranks: Mapping[str, types.CustomLossInp
             raise ValueError(f"{name} calls module {target}, use torch.nn.functional instead")
         elif node.op == "get_attr":
             raise ValueError(f"{name} captures a tensor {target}, pass it as an input")
-        elif node.op == "output":
-            _check_output(name, node.args[0])
+        else:
+            if node.op == "output":
+                _check_output(name, node.args[0])
+            continue
+
+        if op == "gather" and node.kwargs.get("sparse_grad", False) is not False:
+            raise ValueError("gather does not support sparse_grad")
+        if op in ("dim", "ndim", "ndimension", "numel", "size") or op.startswith("math."):
+            metadata.add(node)
+        elif target is getattr and node.args[1] != "T":
+            metadata.add(node)
+        elif target is operator.getitem and isinstance(node.args[0], torch.fx.Node):
+            source, index = node.args
+            if source in metadata:
+                metadata.add(node)
+            elif source in tensor_tuples and isinstance(index, slice):
+                tensor_tuples.add(node)
+        elif op.startswith("operator.") and all(arg in metadata for arg in node.all_input_nodes):
+            metadata.add(node)
+        elif op in ("chunk", "split", "unbind", "sort", "topk", "linalg.slogdet", "linalg.svd"):
+            tensor_tuples.add(node)
+        elif op in ("min", "max") and ("dim" in node.kwargs or (len(node.args) > 1 and isinstance(node.args[1], int))):
+            tensor_tuples.add(node)
+        elif target is torch.where and len(node.args) + len(node.kwargs) == 1:
+            tensor_tuples.add(node)
     return LossHandle(name, inputs, session_id, graph)
 
 
@@ -261,15 +294,22 @@ def run_loss_handle(
     handle: LossHandle, data: Sequence[types.Datum], logprobs_list: Sequence[torch.Tensor]
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Sum differentiable losses and reduce detached metrics across datums."""
+    # lazy: torch is optional.
+    import torch
+
     total = None
     metrics: dict[str, float] = {}
     for datum, logprobs in zip(data, logprobs_list, strict=True):
         inputs = [datum.loss_fn_inputs[key].to_torch().to(device=logprobs.device) for key in handle.input_names]
         loss, values = handle.graph(logprobs, *inputs)
+        if not isinstance(loss, torch.Tensor):
+            raise ValueError(f"{handle.name} must return its loss as a torch.Tensor")
         if loss.ndim != 0:
             raise ValueError(f"{handle.name} must return a scalar loss, got shape {tuple(loss.shape)}")
         total = loss if total is None else total + loss
         for key, value in values.items():
+            if not isinstance(value, torch.Tensor):
+                raise ValueError(f"{handle.name} metric {key!r} must be a torch.Tensor")
             if value.ndim != 0:
                 raise ValueError(f"{handle.name} metric {key!r} must be a scalar tensor, got shape {tuple(value.shape)}")
             metrics[key] = metrics.get(key, 0.0) + float(value.detach().item())

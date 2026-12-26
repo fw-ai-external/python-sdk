@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 
 from fireworks.training.sdk import types
 from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
-from fireworks.training.sdk._core._exceptions import APIStatusError
+from fireworks.training.sdk._core._exceptions import APIError, APIStatusError
 from fireworks.training.sdk._wire.negotiation import model_wire_state, session_wire_state
 from fireworks.training.sdk._core.lib.sync_only import sync_only
 from fireworks.training.sdk._core.lib.telemetry import Telemetry, capture_exceptions
@@ -134,6 +134,18 @@ class ServiceClient(TelemetryProvider):
         )
         logger.info(f"ServiceClient initialized for session {self.holder._session_id}")
 
+    async def _custom_loss_graph_support(self) -> bool | None:
+        try:
+            capabilities = await self._get_server_capabilities_v2()
+        except APIStatusError as exc:
+            # An old v1-only trainer answers get_server_capabilities with 404; treat it as unsupported.
+            if _custom_loss_graphs_unsupported(exc):
+                return False
+            raise
+        if not capabilities.HasField("supports_custom_loss_graph"):
+            return None
+        return capabilities.supports_custom_loss_graph
+
     def create_custom_loss(
         self, fn: PerDatumLossFn, input_ranks: Mapping[str, types.CustomLossInputRank]
     ) -> APIFuture[LossHandle]:
@@ -143,7 +155,6 @@ class ServiceClient(TelemetryProvider):
         1 for [T] and 2 for [T, K]. Trainers without graph support run the trace locally.
         """
         handle = trace_loss(fn, input_ranks, self.holder.get_session_id())
-        graph = encode_graph(handle)
 
         async def upload() -> LossHandle:
             if session_wire_state(self.holder).wire == "v1":
@@ -151,9 +162,23 @@ class ServiceClient(TelemetryProvider):
                     "create_custom_loss: trainer uses Training API v1, which has no server-side custom loss graphs; using client-side fallback"
                 )
                 return handle
-            request = wire_codec.encode_create_custom_loss(
-                self.holder.allocate_custom_loss_seq_id(), handle.name, handle.inputs, graph
-            )
+            # Validate the upload before reserving a sequence number. Local losses never need a wire graph.
+            try:
+                graph = encode_graph(handle)
+                request = wire_codec.encode_create_custom_loss(0, handle.name, handle.inputs, graph)
+            except ValueError as encoding_error:
+                # An oversized graph never reaches the trainer's capability check.
+                try:
+                    supported = await self._custom_loss_graph_support()
+                except APIError as exc:
+                    raise encoding_error from exc
+                if supported is not False:
+                    raise
+                logger.warning(
+                    "create_custom_loss: trainer does not support server-side custom loss graphs; using client-side fallback"
+                )
+                return handle
+            request.custom_loss_seq_id = self.holder.allocate_custom_loss_seq_id()
 
             async def send() -> LossHandle:
                 try:
@@ -217,6 +242,17 @@ class ServiceClient(TelemetryProvider):
         """Trace and await registration of a per-datum loss."""
         return await self.create_custom_loss(fn, input_ranks)
 
+    async def _get_server_capabilities_v2(self) -> wire_pb.ServerCapabilities:
+        with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+            response, _ = await wire.call(
+                client,
+                "get_server_capabilities",
+                None,
+                wire_pb.ServerCapabilities,
+                max_retries=0,
+            )
+        return response
+
     def _get_server_capabilities_submit(
         self,
     ) -> AwaitableConcurrentFuture[types.GetServerCapabilitiesResponse]:
@@ -227,16 +263,8 @@ class ServiceClient(TelemetryProvider):
                     with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
                         return await client.service.get_server_capabilities(max_retries=0)
 
-                async def v2():
-                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                        response, _ = await wire.call(
-                            client,
-                            "get_server_capabilities",
-                            None,
-                            wire_pb.ServerCapabilities,
-                            max_retries=0,
-                        )
-                    return wire_codec.decode_server_capabilities(response)
+                async def v2() -> types.GetServerCapabilitiesResponse:
+                    return wire_codec.decode_server_capabilities(await self._get_server_capabilities_v2())
 
                 return await session_wire_state(self.holder).call(v1, v2)
 

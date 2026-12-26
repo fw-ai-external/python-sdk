@@ -170,6 +170,7 @@ class _CreateModelResponse(types.CreateModelResponse):
     # callers then fall back to probing the model. See supports_router_replay
     # on FiretitanTrainingClient.
     supports_router_replay: bool | None = None
+    supports_custom_loss_graph: bool | None = None
     supports_target_logprob_support: bool | None = None
     supports_reinforce: bool | None = None
     supports_score_centering: bool | None = None
@@ -1225,7 +1226,7 @@ def _create_base_only_training_client(
         supports_target_logprob_support=getattr(response, "supports_target_logprob_support", None),
         supports_reinforce=getattr(response, "supports_reinforce", None),
         supports_score_centering=getattr(response, "supports_score_centering", None),
-        supports_custom_loss_graph=getattr(response, "supports_custom_loss_graph", False),
+        supports_custom_loss_graph=getattr(response, "supports_custom_loss_graph", None),
         supports_mc_score_centering=getattr(response, "supports_mc_score_centering", None),
         supports_topk_score_centering=getattr(response, "supports_topk_score_centering", None),
         supports_policy_importance_sampling=getattr(response, "supports_policy_importance_sampling", None),
@@ -1667,7 +1668,7 @@ class FiretitanTrainingClient(TrainingClient):
         supports_target_logprob_support: bool | None = None,
         supports_reinforce: bool | None = None,
         supports_score_centering: bool | None = None,
-        supports_custom_loss_graph: bool = False,
+        supports_custom_loss_graph: bool | None = None,
         supports_mc_score_centering: bool | None = None,
         supports_topk_score_centering: bool | None = None,
         supports_policy_importance_sampling: bool | None = None,
@@ -4685,6 +4686,22 @@ class FiretitanServiceClient(ServiceClient):
     ) -> types.GetServerCapabilitiesResponse:
         return await ServiceClient.get_server_capabilities_async(self._server_capabilities_source())
 
+    async def _custom_loss_graph_support(self) -> bool | None:
+        if not self.holder._serverless:
+            return await super()._custom_loss_graph_support()
+        # Serverless has no server-wide capability endpoint. A session's route binds one
+        # trainer, and every training client created in this session (and therefore the
+        # create_custom_loss session route) targets it; the newest non-unloading client
+        # reports that trainer's capability. None means the trainer never advertised it.
+        for client in reversed(self._training_clients):
+            if not client._unloading:
+                supported = client.supports_custom_loss_graph
+                if supported is None and getattr(getattr(client, "_wire_state", None), "wire", None) == "v1":
+                    # The model's own negotiation proved this trainer is Training API v1 only.
+                    return False
+                return supported
+        return None
+
     def _custom_loss_source(self) -> ServiceClient:
         if not hasattr(self, "holder"):
             handle = self._managed_handle
@@ -5336,7 +5353,7 @@ class FiretitanServiceClient(ServiceClient):
             supports_target_logprob_support=getattr(response, "supports_target_logprob_support", None),
             supports_reinforce=getattr(response, "supports_reinforce", None),
             supports_score_centering=getattr(response, "supports_score_centering", None),
-            supports_custom_loss_graph=getattr(response, "supports_custom_loss_graph", False),
+            supports_custom_loss_graph=getattr(response, "supports_custom_loss_graph", None),
             supports_mc_score_centering=getattr(response, "supports_mc_score_centering", None),
             supports_topk_score_centering=getattr(response, "supports_topk_score_centering", None),
             supports_policy_importance_sampling=getattr(response, "supports_policy_importance_sampling", None),

@@ -6,6 +6,7 @@ Full Changelog: [v1.2.49...v1.2.50](https://github.com/fw-ai-external/python-sdk
 
 ### Bug Fixes
 * **training-sdk:** harden server-side custom loss graphs: fall back to local execution only when the trainer does not support graphs, reject non-finite loss, metrics and gradients in the local fallback, use float32 logprobs, pass `max_retries=0` to `create_custom_loss`, and coalesce concurrent registrations.
+* **training-sdk:** align custom loss graph validation with the trainer: allow default `out=None` arguments for `torch.nn.functional.normalize` and `torch.norm`, reject unsupported method targets, sparse gather gradients and oversized graphs, and keep local fallback on trainers without graph support.
 
 ## 1.2.49 (2026-12-22)
 

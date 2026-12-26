@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import math
 import asyncio
 import threading
@@ -93,6 +94,16 @@ def test_ranks_and_ppo() -> None:
         (lambda logprobs: (logprobs, {"custom/x:max": logprobs}), "must be named"),
         (lambda logprobs: (logprobs, {"custom/x:sum": 1}), "must be a torch.Tensor"),
         (lambda logprobs: (logprobs + torch.ones(1), {}), "captures a tensor"),
+        (lambda logprobs: (logprobs.shape.numel(), {}), "requires a tensor"),
+        (lambda logprobs: (logprobs.size().numel(), {}), "requires a tensor"),
+        (lambda logprobs: (logprobs.shape[0].sum(), {}), "requires a tensor"),
+        (lambda logprobs: (logprobs.sort().sum(), {}), "requires a tensor"),
+        (lambda logprobs: (torch.norm(logprobs, 2, None, False, logprobs), {}), "Mutating|output buffer"),
+        (lambda logprobs: (F.normalize(logprobs, 2, -1, 1e-12, logprobs), {}), "Mutating|output buffer"),
+        (lambda logprobs: (torch.where(logprobs > 0).sum(), {}), "requires a tensor"),
+        (lambda logprobs: (torch.where(condition=logprobs > 0).sum(), {}), "requires a tensor"),
+        (lambda logprobs: (torch.gather(logprobs, 0, logprobs.long(), sparse_grad=True).sum(), {}), "sparse_grad"),
+        (lambda logprobs: (logprobs.gather(0, logprobs.long(), sparse_grad=True).sum(), {}), "sparse_grad"),
         (lambda logprobs: (logprobs.unknown(), {}), "Tensor method"),
         (lambda logprobs: (logprobs.add_(1), {}), "add_"),
         (lambda logprobs: (torch.rand_like(logprobs), {}), "only call"),
@@ -131,12 +142,239 @@ def test_invalid_ranks() -> None:
         with pytest.raises(ValueError):
             sdk.trace_loss(weighted, ranks, "s")
 
+    with pytest.raises(ValueError, match="target_tokens input rank must match logprobs"):
+        sdk.trace_loss(
+            lambda logprobs, target_tokens: ((logprobs * target_tokens).sum(), {}),
+            {"logprobs": 2, "target_tokens": 1},
+            "s",
+        )
+
 
 def test_local_loss_must_be_scalar() -> None:
     handle = sdk.trace_loss(lambda logprobs: (logprobs, {}), {"logprobs": 1}, "s")
     datum = sdk.Datum(sdk.ModelInput.from_ints([1]), {"target_tokens": [2]})
     with pytest.raises(ValueError, match="scalar loss"):
         sdk.run_loss_handle(handle, [datum], [torch.ones(1)])
+
+    handle = sdk.trace_loss(lambda logprobs: (logprobs.numel(), {}), {"logprobs": 1}, "s")
+    with pytest.raises(ValueError, match="loss as a torch.Tensor"):
+        sdk.run_loss_handle(handle, [datum], [torch.ones(1)])
+    handle = sdk.trace_loss(
+        lambda logprobs: (logprobs.sum(), {"custom/n:sum": logprobs.shape[0]}), {"logprobs": 1}, "s"
+    )
+    with pytest.raises(ValueError, match="metric 'custom/n:sum' must be a torch.Tensor"):
+        sdk.run_loss_handle(handle, [datum], [torch.ones(1)])
+
+
+def test_norm_defaults() -> None:
+    def normalized_sum(logprobs: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        return F.normalize(logprobs, dim=-1).sum(), {"custom/norm:mean": torch.norm(logprobs)}
+
+    handle = sdk.trace_loss(normalized_sum, {"logprobs": 1}, "s")
+    nodes = {node.target: node for node in sdk.encode_graph(handle).nodes}
+    for target in ("torch.norm", "torch.nn.functional.normalize"):
+        assert nodes[target].kwargs.get("out") is None
+    loss, metrics = handle.graph(torch.tensor([3.0, 4.0]))
+    assert loss.item() == pytest.approx(1.4)
+    assert metrics["custom/norm:mean"].item() == 5.0
+
+
+def test_tensor_methods_after_indexing_and_shape_arithmetic() -> None:
+    handle = sdk.trace_loss(lambda logprobs: ((logprobs.sort()[0] / logprobs.shape[0]).sum(), {}), {"logprobs": 1}, "s")
+    loss, _ = handle.graph(torch.tensor([3.0, 1.0]))
+    assert loss.item() == 2.0
+
+
+def test_where_overloads_and_dense_gather() -> None:
+    def loss(logprobs: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        indices = torch.where(logprobs > 0)[0]
+        values = torch.where(logprobs > 0, input=logprobs, other=0)
+        return values.gather(0, indices, sparse_grad=False).sum(), {}
+
+    handle = sdk.trace_loss(loss, {"logprobs": 1}, "s")
+    assert handle.graph(torch.tensor([-1.0, 2.0]))[0].item() == 2.0
+
+
+def test_graph_argument_limits() -> None:
+    handle = sdk.trace_loss(lambda logprobs: (logprobs[0], {}), {"logprobs": 1}, "s")
+    graph = sdk.encode_graph(handle)
+
+    def encode(value: Any) -> None:
+        graph.nodes[1].args[1] = _encode_arg(value)
+        codec.encode_create_custom_loss(0, handle.name, handle.inputs, graph)
+
+    text = "é" * 2048
+    encode(text)
+    for value in (text + "a", {text + "a": 1}):
+        with pytest.raises(ValueError, match="4096 bytes"):
+            encode(value)
+    for container in (list, tuple, dict.fromkeys):
+        encode(container(map(str, range(256))))
+        with pytest.raises(ValueError, match="256 items"):
+            encode(container(map(str, range(257))))
+    nested: Any = [-(2**63), 2**63 - 1]
+    for _ in range(15):
+        nested = (nested,)
+    encode([nested])
+    for value in ([[nested]], (nested,), {"key": nested}, slice(nested)):
+        with pytest.raises(ValueError, match="nesting"):
+            encode(value)
+    for value in (2**63, -(2**63) - 1):
+        with pytest.raises(ValueError, match=r"graph\.getitem\.args\[1\].*int64"):
+            encode(value)
+
+
+def test_graph_size_includes_name_and_inputs() -> None:
+    handle = sdk.trace_loss(lambda logprobs: (logprobs[0], {}), {"logprobs": 1}, "s")
+    graph = sdk.encode_graph(handle)
+    padding = ["é" * 2048] * 15 + [""]
+    graph.nodes[1].args[1] = padding
+    definition = {"name": handle.name, "inputs": [{"name": "logprobs", "rank": 1}], **graph.model_dump()}
+    size = len(json.dumps(definition, ensure_ascii=False, separators=(",", ":")).encode())
+    padding[-1] = "a" * (65536 - size)
+    codec.encode_create_custom_loss(0, handle.name, handle.inputs, graph)
+    with pytest.raises(ValueError, match="64 KiB"):
+        codec.encode_create_custom_loss(0, handle.name + "x", handle.inputs, graph)
+
+
+@pytest.mark.parametrize(("width", "repeats", "error"), [(300, 1, "256 items"), (256, 100, "64 KiB")])
+def test_large_graph_only_rejected_on_upload(
+    service: sdk.FiretitanServiceClient, width: int, repeats: int, error: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    def large(logprobs: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        total = logprobs.sum()
+        for _ in range(repeats):
+            total = total + logprobs[[0] * width].sum()
+        return total, {}
+
+    ranks = {"logprobs": 1}
+    handle = sdk.trace_loss(large, ranks, "s")
+    assert sdk.encode_graph(handle).nodes
+    with service.holder.aclient(None) as http:
+        http.get = AsyncMock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    content=pb.ServerCapabilities(supports_custom_loss_graph=supported).SerializeToString(),
+                    headers={"content-type": "application/x-protobuf"},
+                )
+                for supported in (True, False)
+            ]
+        )
+    with pytest.raises(ValueError, match=error):
+        service.create_custom_loss(large, ranks).result()
+    with caplog.at_level("WARNING"):
+        unsupported = service.create_custom_loss(large, ranks).result()
+    assert "client-side fallback" in caplog.text
+    assert unsupported.loss_id is None
+    assert [call.args for call in http.get.await_args_list] == [("/api/v2/get_server_capabilities",)] * 2
+    http.post.assert_not_called()
+    service.holder._clear_custom_losses()
+    service.holder._wire_state = WireState(wire="v1")
+    service.holder.aclient.reset_mock()
+    local = service.create_custom_loss(large, ranks).result()
+    assert local.loss_id is None
+    datum = sdk.Datum(sdk.ModelInput.from_ints([1]), {"target_tokens": [2]})
+    for traced in (handle, unsupported, local):
+        loss, _ = sdk.run_loss_handle(traced, [datum], [torch.ones(1)])
+        assert loss.item() == 1 + width * repeats
+    service.holder.aclient.assert_not_called()
+    assert service.holder.allocate_custom_loss_seq_id() == 0
+
+
+def test_large_graph_requires_confirmed_lack_of_support(service: sdk.FiretitanServiceClient) -> None:
+    with service.holder.aclient(None) as http:
+        http.get = AsyncMock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    content=pb.ServerCapabilities().SerializeToString(),
+                    headers={"content-type": "application/x-protobuf"},
+                ),
+                sdk.APIStatusError(
+                    "unavailable", httpx.Response(503, request=httpx.Request("GET", "https://example.org")), None
+                ),
+            ]
+        )
+    for _ in range(2):
+        with pytest.raises(ValueError, match="256 items"):
+            service.create_custom_loss(lambda logprobs: (logprobs[[0] * 300].sum(), {}), {"logprobs": 1}).result()
+    assert http.get.await_count == 2
+    http.post.assert_not_called()
+
+
+def test_encode_graph_error_falls_back_only_when_support_is_false(
+    service: sdk.FiretitanServiceClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(
+        "fireworks.training.sdk._core.lib.public_interfaces.service_client.encode_graph",
+        lambda _handle: (_ for _ in ()).throw(ValueError("bad graph")),
+    )
+
+    def caps(supported: bool) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=pb.ServerCapabilities(supports_custom_loss_graph=supported).SerializeToString(),
+            headers={"content-type": "application/x-protobuf"},
+        )
+
+    with service.holder.aclient(None) as http:
+        http.get = AsyncMock(side_effect=[caps(False), caps(True)])
+    with caplog.at_level("WARNING"):
+        assert service.create_custom_loss(weighted, {"logprobs": 1, "scale": 0}).result().loss_id is None
+    assert "client-side fallback" in caplog.text
+    service.holder._clear_custom_losses()
+    with pytest.raises(ValueError, match="bad graph"):
+        service.create_custom_loss(weighted, {"logprobs": 1, "scale": 0}).result()
+    http.post.assert_not_called()
+
+
+def test_unnegotiated_v1_trainer_falls_back_on_oversized_graph(service: sdk.FiretitanServiceClient) -> None:
+    service.holder._wire_state = WireState(wire=None)
+    with service.holder.aclient(None) as http:
+        http.get = AsyncMock(
+            side_effect=sdk.APIStatusError(
+                "not found",
+                httpx.Response(404, json={"detail": "Not Found"}, request=httpx.Request("GET", "https://example.org")),
+                None,
+            )
+        )
+    handle = service.create_custom_loss(
+        lambda logprobs: (logprobs[[0] * 300].sum(), {}), {"logprobs": 1}
+    ).result()
+    assert handle.loss_id is None
+    http.post.assert_not_called()
+    assert service.holder.allocate_custom_loss_seq_id() == 0
+
+
+def test_serverless_unknown_capability_stays_none(service: sdk.FiretitanServiceClient) -> None:
+    service.holder._serverless = True
+    service._training_clients = [
+        SimpleNamespace(_unloading=False, supports_custom_loss_graph=None, _wire_state=WireState(wire="v2"))
+    ]
+    assert asyncio.run(service._custom_loss_graph_support()) is None
+    service._training_clients = [SimpleNamespace(_unloading=False, supports_custom_loss_graph=False)]
+    assert asyncio.run(service._custom_loss_graph_support()) is False
+    # A model that negotiated Training API v1 proves the bound trainer has no graph support.
+    service._training_clients = [
+        SimpleNamespace(_unloading=False, supports_custom_loss_graph=None, _wire_state=WireState(wire="v1"))
+    ]
+    assert asyncio.run(service._custom_loss_graph_support()) is False
+
+
+def test_gateway_404_from_capability_probe_is_not_a_fallback(service: sdk.FiretitanServiceClient) -> None:
+    with service.holder.aclient(None) as http:
+        http.get = AsyncMock(
+            side_effect=sdk.APIStatusError(
+                "missing trainer",
+                httpx.Response(404, request=httpx.Request("GET", "https://example.org")),
+                {"detail": "get_server_capabilities: rlor trainer job not found"},
+            )
+        )
+    with pytest.raises(ValueError, match="256 items"):
+        service.create_custom_loss(lambda logprobs: (logprobs[[0] * 300].sum(), {}), {"logprobs": 1}).result()
+    http.post.assert_not_called()
+    assert service.holder._custom_loss_keys == {}
 
 
 def test_packaged_operator_list_matches_coordinator() -> None:
@@ -187,6 +425,11 @@ def test_graph_wire() -> None:
     encoded = {n.target: n for n in decoded.graph.nodes}
     assert encoded["operator.getitem"].args[0].map_value.values["ref"].string_value == "logprobs"
     assert encoded["clamp"].kwargs["min"].map_value.values["float"].string_value == "-inf"
+    nodes["clamp"].kwargs["min"] = 2**63
+    with pytest.raises(ValueError, match=r"graph\.clamp\.kwargs\['min'\].*int64"):
+        codec.encode_create_custom_loss(3, handle.name, handle.inputs, graph)
+    with pytest.raises(ValueError, match=r"loss_fn_config\['x'\]\[0\]\.nested\[1\].*int64"):
+        codec.check_loss_fn_config({"x": [{"nested": [0, 2**63]}]})
     assert codec.decode_create_custom_loss(pb.CreateCustomLossResponse(loss_id="id")).loss_id == "id"
     with pytest.raises(ValueError, match="empty loss_id"):
         codec.decode_create_custom_loss(pb.CreateCustomLossResponse())
@@ -223,6 +466,7 @@ def service() -> sdk.FiretitanServiceClient:
 
     holder.run_coroutine_threadsafe = submit
     holder._session_id = "s"
+    holder._serverless = False
     holder._wire_state = WireState(wire="v2")
     holder._training_client_lock = threading.Lock()
     holder._custom_loss_keys = {}
