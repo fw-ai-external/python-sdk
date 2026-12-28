@@ -18,6 +18,8 @@ from fireworks.training.sdk._core._utils import lru_cache
 from fireworks.training.sdk.kimi.k2_identity import get_k2_profile
 from fireworks.training.sdk._core.lib.sidecar import SidecarRPC, SidecarHandle, create_sidecar_handle
 from fireworks.training.sdk.tokenizer_identity import (
+    GLM54_MODEL_NAME,
+    GLM54_REPOSITORY,
     is_code_free_model_name,
     is_minimax_m2_model_name,
     is_kimi_k3_k31_model_name,
@@ -533,7 +535,7 @@ def _load_tokenizer_from_model_info(
     # lazy: tokenizer dependencies and their compatibility backport are optional.
     from transformers.models.auto.tokenization_auto import AutoTokenizer
 
-    from fireworks.training.sdk.tokenizer_compat import patch_duplicate_mistral_regex_kwarg
+    from fireworks.training.sdk.tokenizer_compat import try_load_glm54_tokenizer, patch_duplicate_mistral_regex_kwarg
 
     patch_duplicate_mistral_regex_kwarg()
 
@@ -542,7 +544,11 @@ def _load_tokenizer_from_model_info(
         model_name = model_name.split(":")[0]
     model_context = None if local_model else model_name
 
-    # Use tokenizer_id if provided, otherwise fall back to heuristic logic
+    # FireTitan can report the Fireworks base model with no tokenizer ID.
+    if not tokenizer_id and model_context and model_context.casefold() == GLM54_MODEL_NAME:
+        tokenizer_id = GLM54_REPOSITORY
+
+    # Use tokenizer_id if provided, otherwise fall back to heuristic logic.
     kwargs = {}
     if tokenizer_id is None:
         # We generally adhere to the huggingface convention of "<org>/<model>" but
@@ -621,6 +627,10 @@ def _load_tokenizer_from_model_info(
         tokenizer_id
     ):
         return _load_minimax_tokenizer_json(tokenizer_id, fast=True, **kwargs)
+
+    glm54_tokenizer = try_load_glm54_tokenizer(tokenizer_id)
+    if glm54_tokenizer is not None:
+        return glm54_tokenizer
 
     return AutoTokenizer.from_pretrained(tokenizer_id, fast=True, **kwargs)
 

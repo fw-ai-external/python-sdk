@@ -37,7 +37,7 @@ def test_other_model_type_is_not_recognized(tmp_path: Path) -> None:
     assert identity.is_deepseek_v4_tokenizer_source(str(tmp_path)) is False
 
 
-@pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next", "glm5_next_text"])
+@pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next", "glm5_next_text", "glm_loop", "glm_loop_text"])
 def test_glm_context_restricts_code_without_selecting_v4(tmp_path: Path, model_type: str) -> None:
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     assert identity.requires_code_free_tokenizer_loading(str(tmp_path))
@@ -58,7 +58,9 @@ def test_glm_selected_context_cannot_drop_restrictive_loading_policy(context: st
     assert not identity.is_code_free_model_name(f"customer/{context}-unrelated")
 
 
-@pytest.mark.parametrize("base_model", ["zai-org/GLM-5", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash"])
+@pytest.mark.parametrize(
+    "base_model", ["zai-org/GLM-5", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash", identity.GLM54_MODEL_NAME]
+)
 def test_glm_sdk_context_restricts_an_opaque_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base_model: str
 ) -> None:
@@ -83,6 +85,68 @@ def test_glm_sdk_context_restricts_an_opaque_override(
     assert client.get_tokenizer() is sentinel
     assert _load_tokenizer_from_model_info(base_model, str(tmp_path)) is sentinel
     assert calls == [False, False]
+
+
+def test_glm54_sdk_loads_the_declared_fast_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # lazy: the tokenizer SDK is an optional dependency.
+    from transformers import PreTrainedTokenizerFast
+
+    from fireworks.training.sdk.client import FiretitanTrainingClient
+    from fireworks.training.sdk._core.lib.public_interfaces.sampling_client import _load_tokenizer_from_model_info
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "glm_loop"}))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "TokenizersBackend"}))
+    sentinel = object()
+    calls = []
+
+    def load(source: str, **kwargs: Any) -> Any:
+        calls.append((source, kwargs))
+        return sentinel
+
+    monkeypatch.setattr(PreTrainedTokenizerFast, "from_pretrained", load)
+    _load_tokenizer_from_model_info.cache_clear()
+    try:
+        assert _load_tokenizer_from_model_info(identity.GLM54_MODEL_NAME) is sentinel
+        assert _load_tokenizer_from_model_info(identity.GLM54_MODEL_NAME, str(tmp_path)) is sentinel
+        client = FiretitanTrainingClient.__new__(FiretitanTrainingClient)
+        client._tokenizer_model = identity.GLM54_REPOSITORY
+        client._tokenizer_base_model = identity.GLM54_MODEL_NAME
+        assert client.get_tokenizer() is sentinel
+        client._tokenizer_model = identity.GLM54_MODEL_NAME
+        assert client.get_tokenizer() is sentinel
+        local_alias = tmp_path / "accounts" / "fireworks" / "models" / "glm-5p4"
+        local_alias.mkdir(parents=True)
+        (local_alias / "config.json").write_text(json.dumps({"model_type": "glm_loop"}))
+        (local_alias / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "TokenizersBackend"}))
+        monkeypatch.chdir(tmp_path)
+        client._tokenizer_model = identity.GLM54_MODEL_NAME
+        assert client.get_tokenizer() is sentinel
+    finally:
+        _load_tokenizer_from_model_info.cache_clear()
+    assert calls == [
+        (source, {"extra_special_tokens": {}, "trust_remote_code": False})
+        for source in (
+            identity.GLM54_REPOSITORY,
+            str(tmp_path),
+            identity.GLM54_REPOSITORY,
+            identity.GLM54_REPOSITORY,
+            identity.GLM54_MODEL_NAME,
+        )
+    ]
+    assert identity.TOKENIZER_IDENTITY_POLICY_CAPABILITY.endswith("exact-standard-context-v10")
+    for repo in ("zai-org/GLM-5.4", "zai-org/GLM-5.4/", " zai-org/GLM-5.4/ ", "zai-org/GLM-5.4-BF16", "zai-org/GLM-5.4-FP8"):
+        assert identity.is_glm54_tokenizer_source(repo)
+        assert identity.is_glm5_model_name(repo)
+    for renderer in (
+        "glm54_low",
+        "glm54_high",
+        "glm54_max",
+        "glm54_preserve_thinking_low",
+        "glm54_preserve_thinking_high",
+        "glm54_preserve_thinking_max",
+    ):
+        assert identity.is_glm5_model_name(renderer)
+        assert identity.is_code_free_model_name(renderer)
 
 
 @pytest.mark.parametrize("model_type", ["qwen3", "llama", "new_model_family"])

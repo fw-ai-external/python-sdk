@@ -9,7 +9,7 @@ Currently covered families:
 
 * DeepSeek V4 (``deepseek_v4``), recognized by ``tokenizer.json`` digests;
 * DeepSeek V4.1, restricted separately without selecting a V4 renderer;
-* GLM-5 / GLM-5.3 / GLM-5.3-Flash, restricted by exact selected context,
+* GLM-5 / GLM-5.3 / GLM-5.3-Flash / GLM-5.4, restricted by exact selected context,
   model configuration or their shared fast-tokenizer data, not chat identity;
 * Kimi K3 / K3.1 (``kimi_k3`` / ``kimi_k31``), recognized by the shared
   tiktoken vocabulary digest plus a pinned ``tokenizer_config.json`` digest.
@@ -41,18 +41,27 @@ DEEPSEEK_V4_REPOSITORIES = frozenset({"deepseek-ai/DeepSeek-V4-Flash-0731", "dee
 # Capability history: "deepseek-v4-tokenizer-identity/separate-family-and-code-policy"
 # covered DeepSeek V4 only; later revisions added V4.1, saved Kimi profiles,
 # GLM and exact restrictive standard-family/renderer context.
-TOKENIZER_IDENTITY_POLICY_CAPABILITY = "deepseek-v4-v41+kimi-k3-k31+glm5-tokenizer-identity/exact-standard-context-v9"
+TOKENIZER_IDENTITY_POLICY_CAPABILITY = "deepseek-v4-v41+kimi-k3-k31+glm5-tokenizer-identity/exact-standard-context-v10"
 
-GLM5_MODEL_TYPES = frozenset({"glm_moe_dsa", "glm5_next", "glm5_next_text"})
-GLM5_REPOSITORIES = frozenset(
-    {
-        "zai-org/GLM-5",
-        "zai-org/GLM-5-FP8",
-        "zai-org/GLM-5.3",
-        "zai-org/GLM-5.3-BF16",
-        "zai-org/GLM-5.3-Flash",
-        "zai-org/GLM-5.3-Flash-BF16",
-    }
+GLM54_REPOSITORY = "zai-org/GLM-5.4"
+GLM54_REPOSITORIES = frozenset({GLM54_REPOSITORY, "zai-org/GLM-5.4-BF16", "zai-org/GLM-5.4-FP8"})
+_GLM54_REPOSITORIES_CASEFOLDED = frozenset(repo.casefold() for repo in GLM54_REPOSITORIES)
+GLM54_MODEL_NAME = "accounts/fireworks/models/glm-5p4"
+GLM54_MODEL_TYPES = frozenset({"glm_loop", "glm_loop_text"})
+
+GLM5_MODEL_TYPES = frozenset({"glm_moe_dsa", "glm5_next", "glm5_next_text"}) | GLM54_MODEL_TYPES
+GLM5_REPOSITORIES = (
+    frozenset(
+        {
+            "zai-org/GLM-5",
+            "zai-org/GLM-5-FP8",
+            "zai-org/GLM-5.3",
+            "zai-org/GLM-5.3-BF16",
+            "zai-org/GLM-5.3-Flash",
+            "zai-org/GLM-5.3-Flash-BF16",
+        }
+    )
+    | GLM54_REPOSITORIES
 )
 GLM5_MODEL_NAMES = frozenset(
     {
@@ -62,18 +71,23 @@ GLM5_MODEL_NAMES = frozenset(
         "zai-org/glm-5.3-bf16",
         "zai-org/glm-5.3-flash",
         "zai-org/glm-5.3-flash-bf16",
+        *(repo.lower() for repo in GLM54_REPOSITORIES),
         "accounts/fireworks/models/glm-5",
         "accounts/fireworks/models/glm-5p3",
         "accounts/fireworks/models/glm-5p3-flash",
+        GLM54_MODEL_NAME,
         "glm5",
         "glm53",
         "glm53_flash",
         "glmmoedsaforcausallm",
         "glm5nextforconditionalgeneration",
+        "glmloopforconditionalgeneration",
     }
 )
 GLM5_RENDERER_NAMES = frozenset(
-    name + suffix for name in ("glm5", "glm53", "glm53_flash") for suffix in ("", "_interleaved", "_preserve_thinking")
+    name + suffix
+    for name in ("glm5", "glm53", "glm53_flash", "glm54")
+    for suffix in ("", "_interleaved", "_preserve_thinking")
 ) | {
     "glm5_release",
     "glm53_flash_preserve_thinking_low",
@@ -82,6 +96,12 @@ GLM5_RENDERER_NAMES = frozenset(
     "glm53_flash_low",
     "glm53_flash_high",
     "glm53_flash_max",
+    "glm54_preserve_thinking_low",
+    "glm54_preserve_thinking_high",
+    "glm54_preserve_thinking_max",
+    "glm54_low",
+    "glm54_high",
+    "glm54_max",
 }
 # The original and fast-tokenizer save_pretrained forms are byte-identical.
 GLM5_TOKENIZER_JSON_SHA256 = frozenset({"19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d"})
@@ -271,6 +291,24 @@ def is_code_free_model_name(model_name: str | None) -> bool:
         "accounts/fireworks/models/deepseek-v4.1-flash",
         "accounts/fireworks/models/deepseek-v4p1-flash",
     }
+
+
+def is_glm54_tokenizer_source(tokenizer_model: str) -> bool:
+    """Identify the released tokenizer declaration for fast-backend loading."""
+    if not tokenizer_model:
+        return False
+    root = Path(tokenizer_model)
+    if not root.is_dir():
+        normalized = tokenizer_model.strip().rstrip("/").casefold()
+        return normalized in _GLM54_REPOSITORIES_CASEFOLDED
+
+    model_config = _read_json(root / "config.json") or {}
+    model_type = model_config.get("model_type")
+    if not isinstance(model_type, str) or model_type not in GLM54_MODEL_TYPES:
+        return False
+
+    tokenizer_config = _read_json(root / "tokenizer_config.json") or {}
+    return tokenizer_config.get("tokenizer_class") == "TokenizersBackend"
 
 
 def is_glm5_model_name(model_name: str | None) -> bool:

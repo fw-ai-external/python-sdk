@@ -43,6 +43,8 @@ from fireworks.training.sdk._core import TrainingError, APIStatusError, Sampling
 from fireworks.training.sdk._core._compat import model_dump as _training_model_dump
 from fireworks.training.sdk.kimi.k2_identity import get_k2_profile
 from fireworks.training.sdk.tokenizer_identity import (
+    GLM54_MODEL_NAME,
+    GLM54_REPOSITORY,
     is_code_free_model_name,
     is_minimax_m2_model_name,
     is_kimi_k3_k31_model_name,
@@ -3931,7 +3933,10 @@ class FiretitanTrainingClient(TrainingClient):
         # lazy: tokenizer downloads are optional; transport needs no transformers.
         from transformers import AutoTokenizer
 
-        from fireworks.training.sdk.tokenizer_compat import patch_duplicate_mistral_regex_kwarg
+        from fireworks.training.sdk.tokenizer_compat import (
+            try_load_glm54_tokenizer,
+            patch_duplicate_mistral_regex_kwarg,
+        )
 
         patch_duplicate_mistral_regex_kwarg()
 
@@ -3967,6 +3972,15 @@ class FiretitanTrainingClient(TrainingClient):
             from fireworks.training.sdk._core.lib.public_interfaces.sampling_client import _load_minimax_tokenizer_json
 
             return _load_minimax_tokenizer_json(self._tokenizer_model)
+        glm54_source = (
+            GLM54_REPOSITORY
+            if not os.path.isdir(self._tokenizer_model)
+            and self._tokenizer_model.strip().rstrip("/").casefold() == GLM54_MODEL_NAME
+            else self._tokenizer_model
+        )
+        glm54_tokenizer = try_load_glm54_tokenizer(glm54_source)
+        if glm54_tokenizer is not None:
+            return glm54_tokenizer
         if (
             independent_code_free_context
             or is_standard_tokenizer_model_name(base_model)

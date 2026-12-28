@@ -9,6 +9,20 @@ from typing import Any
 import transformers
 from packaging.version import Version
 
+from fireworks.training.sdk.tokenizer_identity import is_glm54_tokenizer_source
+
+
+def try_load_glm54_tokenizer(tokenizer_model: str) -> transformers.PreTrainedTokenizerFast | None:
+    """Use the serialized fast tokenizer with Transformers 4 and 5."""
+    if not is_glm54_tokenizer_source(tokenizer_model):
+        return None
+
+    # Transformers 4 has no TokenizersBackend class and expects a mapping
+    # for extra_special_tokens. tokenizer.json already defines the special IDs.
+    return transformers.PreTrainedTokenizerFast.from_pretrained(
+        tokenizer_model, extra_special_tokens={}, trust_remote_code=False
+    )
+
 
 # TEMPORARY DUPLICATION: standalone clients share this backport until their Transformers minimum is at least 5.4.
 def patch_duplicate_mistral_regex_kwarg() -> None:
