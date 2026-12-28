@@ -285,6 +285,7 @@ def is_glm5_model_name(model_name: str | None) -> bool:
 # Whitespace separates entries only; names, namespaces and sizes are never inferred.
 _STANDARD_TOKENIZER_MODEL_NAMES = frozenset("""
     meta-models/muse-glimmer-30b accounts/fireworks/models/muse-glimmer-30b
+    meta-models/muse-glimmer-1.5-30b accounts/fireworks/models/muse-glimmer-1p5-30b
     meta-models/muse-spark-1.2-816b-a42b-nvfp4-open accounts/fireworks/models/muse-spark-open-nvfp4
     reflection/beam-1.0-501b-a23b reflection/beam-1.0-501b-a23b-nvfp4
     accounts/fireworks/models/beam-1p0-501b-a23b-nvfp4
@@ -361,7 +362,9 @@ _STANDARD_TOKENIZER_MODEL_TYPES = frozenset("""
     nemotronhforcausallm nemotronh_omni_reasoning_v3 nemotronh_nano_omni_reasoning_v3
     """.split())
 _STANDARD_TOKENIZER_RENDERER_NAMES = frozenset("""
-    muse_glimmer muse_spark muse_spark_low muse_spark_medium muse_spark_high muse_spark_xhigh beam
+    muse_glimmer
+    muse_glimmer_1p5 muse_glimmer_1p5_low muse_glimmer_1p5_medium muse_glimmer_1p5_high muse_glimmer_1p5_xhigh
+    muse_spark muse_spark_low muse_spark_medium muse_spark_high muse_spark_xhigh beam
     qwen2_5 qwen3 qwen3_vl qwen3_vl_instruct qwen3_disable_thinking qwen3_instruct
     qwen3_5 qwen3_5_disable_thinking qwen3_5_interleaved qwen3_5_disable_thinking_interleaved
     qwen3_6 qwen3_6_disable_thinking qwen3_6_preserve_thinking qwen3_6_interleaved

@@ -24,6 +24,8 @@ CONTEXTS = [
     "accounts/fireworks/models/llama-v3p1-nemotron-70b-instruct",
     "meta-models/Muse-Glimmer-30B",
     "accounts/fireworks/models/muse-glimmer-30b",
+    "meta-models/Muse-Glimmer-1.5-30B",
+    "accounts/fireworks/models/muse-glimmer-1p5-30b",
     "meta-models/Muse-Spark-1.2-816B-A42B-NVFP4-open",
     "accounts/fireworks/models/muse-spark-open-nvfp4",
     "reflection/Beam-1.0-501B-A23B",
@@ -129,6 +131,20 @@ def test_standard_context_never_uses_basename_or_substring(context: str) -> None
     basename = context.rsplit("/", 1)[-1]
     for unknown in (f"acme/{basename}", f"/tmp/{basename}", f"{context}-unreviewed", f"prefix/{context}"):
         assert not identity.is_standard_tokenizer_model_name(unknown), unknown
+
+
+@pytest.mark.parametrize(
+    "renderer_name",
+    [
+        "muse_glimmer_1p5",
+        "muse_glimmer_1p5_low",
+        "muse_glimmer_1p5_medium",
+        "muse_glimmer_1p5_high",
+        "muse_glimmer_1p5_xhigh",
+    ],
+)
+def test_muse_glimmer_1p5_renderer_names_use_standard_policy(renderer_name: str) -> None:
+    assert identity.is_standard_tokenizer_renderer_name(renderer_name)
 
 
 @pytest.mark.parametrize("model_type", ["qwen3", "muse_glimmer", "muse_spark", "beam"])
