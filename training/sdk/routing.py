@@ -56,14 +56,16 @@ class RoutingReferences:
         position = 0
         for span in spans:
             count = span["count"]
-            if type(count) is not int or count <= 0 or span["input_token_start"] != position:
+            input_start = span["input_token_start"]
+            if type(count) is not int or count <= 0 or type(input_start) is not int or input_start != position:
                 raise ValueError("R3 ranges must cover input positions exactly once")
             index = span.get("file_index")
             if index is not None:
                 start = span["file_row_start"]
                 if type(index) is not int or not 0 <= index < len(files):
                     raise ValueError("Invalid R3 file index")
-                if type(start) is not int or start < 0 or start + count > files[index]["row_count"]:
+                row_count = files[index]["row_count"]
+                if type(start) is not int or type(row_count) is not int or start < 0 or start + count > row_count:
                     raise ValueError("Invalid R3 file range")
                 if files[index].get("format") != "parquet_v1":
                     raise ValueError("Unsupported R3 file format")
