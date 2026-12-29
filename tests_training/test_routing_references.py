@@ -285,3 +285,27 @@ def test_trainer_validates_shared_replay_references(field):
     datum.model_input = datum.model_input.model_copy(update={"chunks": model.append_int(3).chunks})
     with pytest.raises(ValueError, match="must match the model input token length"):
         client._validate_replay_references([datum])
+
+
+@pytest.mark.parametrize("bad_start", [0.0, False, "0"])
+def test_from_dict_rejects_non_integer_input_token_start(bad_start):
+    # bool/float compare equal to 0, so an equality-only check would accept
+    # them and re-emit them on the wire via to_dict().
+    payload = {
+        "length": 1,
+        "files": [{"format": "parquet_v1", "row_count": 1}],
+        "spans": [{"input_token_start": bad_start, "count": 1, "file_index": 0, "file_row_start": 0}],
+    }
+    with pytest.raises(ValueError, match="cover input positions"):
+        RoutingReferences.from_dict(payload)
+
+
+@pytest.mark.parametrize("bad_row_count", [1.0, True, "1"])
+def test_from_dict_rejects_non_integer_row_count(bad_row_count):
+    payload = {
+        "length": 1,
+        "files": [{"format": "parquet_v1", "row_count": bad_row_count}],
+        "spans": [{"input_token_start": 0, "count": 1, "file_index": 0, "file_row_start": 0}],
+    }
+    with pytest.raises(ValueError, match="Invalid R3 file range"):
+        RoutingReferences.from_dict(payload)
