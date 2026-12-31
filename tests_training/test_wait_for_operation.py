@@ -161,6 +161,61 @@ class TestPromoteCheckpointAsyncOptIn:
         assert mock_post.call_args_list[0].kwargs["json"]["async_promotion"] is True
         assert "async_promotion" not in mock_post.call_args_list[1].kwargs["json"]
 
+    def test_promote_session_checkpoint_waits_for_async_operation(self, client: FireworksClient):
+        started = MagicMock()
+        started.is_success = True
+        started.json.return_value = {
+            "operation": {"name": "accounts/acct/operations/promote-1"}
+        }
+        completed = {
+            "name": "accounts/acct/operations/promote-1",
+            "done": True,
+            "response": {
+                "@type": "type.googleapis.com/gateway.Model",
+                "name": "accounts/acct/models/out",
+                "state": "READY",
+            },
+        }
+
+        with (
+            patch.object(client, "_post", return_value=started) as mock_post,
+            patch.object(client, "_wait_for_operation", return_value=completed) as mock_wait,
+        ):
+            model = client.promote_session_checkpoint(
+                name="accounts/acct/trainingSessions/session-1/checkpoints/cp-1",
+                output_model_id="out",
+                base_model="accounts/fireworks/models/base",
+            )
+
+        assert model == {"name": "accounts/acct/models/out", "state": "READY"}
+        assert mock_post.call_args.kwargs["json"]["async_promotion"] is True
+        mock_wait.assert_called_once_with({"name": "accounts/acct/operations/promote-1"})
+
+    def test_promote_session_checkpoint_retries_without_async_field_for_old_server(self, client: FireworksClient):
+        old_server_resp = MagicMock()
+        old_server_resp.is_success = False
+        old_server_resp.status_code = 400
+        old_server_resp.json.return_value = {
+            "error": {"message": 'unknown field "async_promotion"'}
+        }
+        sync_resp = MagicMock()
+        sync_resp.is_success = True
+        sync_resp.json.return_value = {
+            "model": {"name": "accounts/acct/models/out", "state": "READY"}
+        }
+
+        with patch.object(client, "_post", side_effect=[old_server_resp, sync_resp]) as mock_post:
+            model = client.promote_session_checkpoint(
+                name="accounts/acct/trainingSessions/session-1/checkpoints/cp-1",
+                output_model_id="out",
+                base_model="accounts/fireworks/models/base",
+            )
+
+        assert model["name"] == "accounts/acct/models/out"
+        assert mock_post.call_count == 2
+        assert mock_post.call_args_list[0].kwargs["json"]["async_promotion"] is True
+        assert "async_promotion" not in mock_post.call_args_list[1].kwargs["json"]
+
     def test_promote_checkpoint_502_blames_transient_api_failure(self, client: FireworksClient):
         resp = MagicMock()
         resp.is_success = False
