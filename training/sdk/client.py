@@ -69,6 +69,7 @@ from fireworks.training.sdk._comms import Comms, comms_context
 from fireworks.training.sdk.routing import (
     RoutingReferences,
     RoutingMatrixFormat,
+    parse_protected_store,
     validate_rollout_tokens_batch,
     validate_rollout_tokens_references,
 )
@@ -325,7 +326,7 @@ def _serverless_caller_headers(default_headers: Mapping[str, str] | None) -> dic
 def _is_credential_header(name: str) -> bool:
     """Whether a header may carry a credential; sampler handles never include these."""
     lowered = name.lower()
-    return any(marker in lowered for marker in _CREDENTIAL_HEADER_MARKERS)
+    return lowered == "x-fireworks-replay-admission" or any(marker in lowered for marker in _CREDENTIAL_HEADER_MARKERS)
 
 
 @dataclass(frozen=True)
@@ -338,6 +339,7 @@ class _SamplingClientPickleState:
     request_context: dict[str, Any] | None
     r3_store_id: str | None
     r3_binding_required: bool
+    replay_recipient: str | None = None
     api_key: str | None = None
     # Inflight-sampling state; defaults keep older handles/pickles decodable.
     cache_namespace: str | None = None
@@ -383,6 +385,7 @@ def _unpickle_firetitan_sampling_client(
             "parquet_v1",
             state.r3_store_id,
             rollout_tokens_supported=state.rollout_tokens_supported,
+            replay_recipient=state.replay_recipient,
         )
     if state.request_context is not None:
         client.deployment_sampler._request_context = dict(state.request_context)
@@ -448,10 +451,10 @@ class FiretitanSamplingClient(SamplingClient):
             # Only the recognized identity keys ever reach an error report, so
             # only those are worth carrying (a credential would never be used).
             request_context=clean_context(sampler._request_context) or None,
-            # The durable R3 state is the negotiated shared-storage binding; the
-            # Shared-storage capture uses the bound trainer store.
-            r3_store_id=sampler.r3_store_id,
-            r3_binding_required=bool(getattr(sampler, "_r3_binding_required", False)),
+            # Older deployment samplers expose only the physical store.
+            r3_store_id=getattr(sampler, "negotiated_replay_store", sampler.r3_store_id),
+            replay_recipient=getattr(sampler, "replay_recipient", None),
+            r3_binding_required=getattr(sampler, "_r3_binding_required", False),
             api_key=None if extract_workload_identity_auth(sampler) is not None else sampler.api_key,
             cache_namespace=getattr(sampler, "cache_namespace", None),
             min_weight_version=getattr(sampler, "min_weight_version", None),
@@ -502,6 +505,8 @@ class FiretitanSamplingClient(SamplingClient):
         headers = {key: value for key, value in state.additional_headers.items() if not _is_credential_header(key)}
         state = replace(state, additional_headers=headers, api_key=None)
         fields_ = asdict(state)
+        if state.replay_recipient is None:
+            fields_.pop("replay_recipient")
         payload = json.dumps(fields_, separators=(",", ":"))
         return base64.urlsafe_b64encode(payload.encode()).decode()
 
@@ -1601,7 +1606,9 @@ def _validate_score_centering_references(data: list[types.Datum], estimator: str
         if top and extra:
             raise ValueError(f"Datum {index}: top sampling and extra sampling SC candidates are mutually exclusive")
         if top and estimator != "top_sampling":
-            raise ValueError(f"Datum {index}: top_sampling_references require score_centering_estimator='top_sampling'")
+            raise ValueError(
+                f"Datum {index}: top_sampling_references require score_centering_estimator='top_sampling'"
+            )
         if extra and estimator != "extra_sampling":
             raise ValueError(f"Datum {index}: sample_extra_references require extra sampling score centering")
         if estimator == "extra_sampling" and not extra:
@@ -1656,6 +1663,28 @@ class FiretitanTrainingClient(TrainingClient):
     behavior unchanged. Other core methods use the owned TrainingClient runtime.
     """
 
+    # Defaults also cover clients restored before replay binding was introduced.
+    _replay_recipient: str | None = None
+    _resolve_replay_run: Callable[[str], str | None] | None = None
+
+    @property
+    def replay_recipient(self) -> str | None:
+        if self._resolve_replay_run is not None:
+            raise TrainingError("Protected replay requires a resolved recipient run name")
+        return self._replay_recipient
+
+    def _ensure_replay_recipient(self) -> None:
+        """Retry a missed account lookup before reserving a save or publishing any weights."""
+        resolve = self._resolve_replay_run
+        if resolve is not None:
+            recipient = resolve(self.model_id)
+            if not recipient:
+                raise TrainingError(
+                    "Cannot resolve the recipient run name for protected replay. Retry sampler binding."
+                )
+            self.run_name = self._replay_recipient = recipient
+            self._resolve_replay_run = None
+
     def __init__(
         self,
         holder,
@@ -1665,6 +1694,7 @@ class FiretitanTrainingClient(TrainingClient):
         lora_rank: int = 0,
         first_sampler_checkpoint_type: SamplerCheckpointType = "base",
         run_name: str | None = None,
+        resolve_run_name: Callable[[str], str | None] | None = None,
         comms: Comms = "v1",
         r3_store_id: str | None = None,
         routing_matrix_format: RoutingMatrixFormat | None = None,
@@ -1686,6 +1716,22 @@ class FiretitanTrainingClient(TrainingClient):
         self._comms = comms
         self.routing_matrix_format = "parquet_v1" if routing_matrix_format == "parquet_v1" else None
         self.r3_store_id = r3_store_id if self.routing_matrix_format == "parquet_v1" else None
+        try:
+            protected = parse_protected_store(self.r3_store_id)
+        except ValueError as error:
+            raise TrainingError("Invalid protected replay store advertised by trainer") from error
+        if protected:
+            scope, physical = protected
+            if scope is None:
+                raise TrainingError("Invalid protected replay store advertised by trainer")
+            if scope == "pooled" and not run_name:
+                if resolve_run_name is None or _run_id_from_model_id(model_id) is None:
+                    raise TrainingError("Protected pooled replay requires the full recipient run name")
+                # The trainer has already created this run. Keep the handle, but
+                # never negotiate an unprotected store while the name is unknown.
+                self._resolve_replay_run = resolve_run_name
+            self.r3_store_id = physical
+            self._replay_recipient = run_name if scope == "pooled" else "dedicated"
         # Trainer-authoritative: True/False when the trainer advertised whether
         # its loaded base model has MoE layers Router Replay can replay; None
         # when the trainer predates the field. Unlike routing_matrix_format
@@ -1701,7 +1747,8 @@ class FiretitanTrainingClient(TrainingClient):
         self.supports_topk_score_centering = supports_topk_score_centering is True
         self.supports_policy_importance_sampling = supports_policy_importance_sampling is True
         self.supports_policy_diagnostics = supports_policy_diagnostics is True
-        self.supports_rollout_tokens_references = supports_rollout_tokens_references is True
+        # The separate rollout-token file has no encrypted writer or reader yet.
+        self.supports_rollout_tokens_references = supports_rollout_tokens_references is True and not protected
         self._trainer_supports_rdma_weight_sync = supports_rdma_weight_sync is True
         self._trainer_rdma_weight_sync_enabled = rdma_weight_sync_enabled
         super().__init__(holder=holder, model_seq_id=model_seq_id, model_id=model_id)
@@ -1817,7 +1864,12 @@ class FiretitanTrainingClient(TrainingClient):
             if required:
                 raise RuntimeError("RDMA weight sync is enabled but the sampler backend does not support RDMA")
             return sampler
-        eligible = sampler.allow_rdma and self.run_name is None and not sampler.cmek_resource
+        eligible = (
+            sampler.allow_rdma
+            and self.run_name is None
+            and self._resolve_replay_run is None
+            and not sampler.cmek_resource
+        )
         if not eligible and not required:
             # Legacy LoRA/session deployments need not expose base-model hotload
             # status. The rollout enforces its flag at FILE publication as well.
@@ -2825,6 +2877,8 @@ class FiretitanTrainingClient(TrainingClient):
                 raise ValueError("Inline routing matrices are unsupported; use shared-storage references")
             rollout_raw = getattr(model_input, "rollout_tokens_references", None)
             if rollout_raw is not None:
+                if self._resolve_replay_run is not None or self._replay_recipient:
+                    raise ValueError("Protected replay does not support rollout_tokens_references")
                 if not self.r3_store_id:
                     raise ValueError("rollout_tokens_references require trainer shared storage")
                 rollout_batch.append(
@@ -3481,6 +3535,8 @@ class FiretitanTrainingClient(TrainingClient):
         ttl_seconds: int | None = None,
     ) -> FiretitanSamplingClient:
         """Async variant of :meth:`save_weights_and_get_sampling_client`."""
+        if self._resolve_replay_run is not None:
+            await asyncio.to_thread(self._ensure_replay_recipient)
         return await self.save_weights_and_get_sampling_client_submit(
             retry_config,
             name=name,
@@ -3523,6 +3579,7 @@ class FiretitanTrainingClient(TrainingClient):
         ttl_seconds: int | None,
     ) -> tuple[str, SamplerCheckpointType, ExportPrecision | None, ExportRounding | None]:
         _reject_checkpoint_ttl(ttl_seconds)
+        self._ensure_replay_recipient()
         resolved_name = name if name is not None else f"sampler-{uuid.uuid4().hex[:8]}"
         resolved_checkpoint_type = self._next_sampler_checkpoint_type("base" if self._lora_rank == 0 else None)
         resolved_export_precision = resolve_export_precision(
@@ -3603,6 +3660,7 @@ class FiretitanTrainingClient(TrainingClient):
         self._inflight_target_mode()
         # Validate REST credentials before saving or publishing anything.
         self._inflight_rest_auth_kwargs("inflight sampling")
+        self._ensure_replay_recipient()
         save_request_id = self._get_request_id()
         return {
             "cache_namespace": str(uuid.uuid4()),
@@ -3825,11 +3883,7 @@ class FiretitanTrainingClient(TrainingClient):
             min_weight_version=min_weight_version,
             inflight=inflight,
         )
-        sampler.deployment_sampler.negotiate_routing_matrix_format(
-            self.routing_matrix_format,
-            self.r3_store_id,
-            rollout_tokens_supported=self.rollout_tokens_supported,
-        )
+        self._bind_replay_store(sampler.deployment_sampler)
         return sampler
 
     def _sampling_client_for_snapshot(self, model_path: str, retry_config: Any) -> FiretitanSamplingClient:
@@ -3900,12 +3954,20 @@ class FiretitanTrainingClient(TrainingClient):
         sampler = sampler_backend.get_sampling_client()
         sampler.deployment_sampler = sampler.deployment_sampler._copy_for_r3_binding()
         sampler.deployment_sampler._r3_binding_required = False
-        sampler.deployment_sampler.negotiate_routing_matrix_format(
-            self.routing_matrix_format,
-            self.r3_store_id,
-            rollout_tokens_supported=self.rollout_tokens_supported,
-        )
+        self._bind_replay_store(sampler.deployment_sampler)
         return sampler
+
+    def _bind_replay_store(self, sampler: DeploymentSampler) -> None:
+        self._ensure_replay_recipient()
+        recipient = self.replay_recipient
+        if recipient:
+            sampler.negotiate_routing_matrix_format(
+                self.routing_matrix_format, self.r3_store_id, replay_recipient=recipient
+            )
+        else:
+            sampler.negotiate_routing_matrix_format(
+                self.routing_matrix_format, self.r3_store_id, rollout_tokens_supported=self.rollout_tokens_supported
+            )
 
     async def create_sampling_client_async(
         self,
@@ -4248,7 +4310,9 @@ class FiretitanServiceClient(ServiceClient):
         self._default_training_tier: TrainingTier | None = None
         if serverless:
             headers = dict(kwargs.get("default_headers") or {})
-            channel_header_names = [name for name in headers if name.lower() == TRAINING_RELEASE_CHANNEL_HEADER.lower()]
+            channel_header_names = [
+                name for name in headers if name.lower() == TRAINING_RELEASE_CHANNEL_HEADER.lower()
+            ]
             if release_channel is None and not channel_header_names:
                 release_channel = os.environ.get(TRAINING_RELEASE_CHANNEL_ENV)
             if release_channel is not None:
@@ -5369,6 +5433,7 @@ class FiretitanServiceClient(ServiceClient):
             model_id=model_id,
             lora_rank=lora_rank,
             run_name=self._serverless_run_name(model_id),
+            resolve_run_name=self._serverless_run_name,
             comms=response.comms,
             r3_store_id=response.r3_store_id,
             routing_matrix_format=response.routing_matrix_format,
@@ -5823,10 +5888,14 @@ class FiretitanServiceClient(ServiceClient):
             elif len(clients) > 1 and any(client.routing_matrix_format == "parquet_v1" for client in clients):
                 sampler.deployment_sampler._r3_binding_required = True
         if training_client is not None:
+            if isinstance(training_client, FiretitanTrainingClient):
+                training_client._ensure_replay_recipient()
             sampler.deployment_sampler.negotiate_routing_matrix_format(
                 training_client.routing_matrix_format,
                 training_client.r3_store_id,
                 rollout_tokens_supported=bool(getattr(training_client, "rollout_tokens_supported", False)),
+                # Managed handles may supply a pre-binding client with only a physical store.
+                replay_recipient=getattr(training_client, "replay_recipient", None),
             )
         return sampler
 
@@ -6073,7 +6142,9 @@ class FiretitanServiceClient(ServiceClient):
             )
 
         ready = deploy_mgr.wait_for_ready(resolved_config.deployment_id, timeout_s=timeout_s)
-        model = ready.inference_model or f"accounts/{deploy_mgr.account_id}/deployments/{resolved_config.deployment_id}"
+        model = (
+            ready.inference_model or f"accounts/{deploy_mgr.account_id}/deployments/{resolved_config.deployment_id}"
+        )
         return self.create_deployment_sampler_for_model(
             model,
             tokenizer=tokenizer,

@@ -743,3 +743,63 @@ async def test_rollout_tokens_discarded_on_raw_logprob_fallback_and_sse_conflict
             await sampler.async_completions_stream([1, 2, 3], max_tokens=2, logprobs=True, include_rollout_tokens=True)
     finally:
         sampler.close()
+
+
+@pytest.mark.parametrize("recipient", ["dedicated", "accounts/test/trainingRuns/run-" + "b" * 32])
+async def test_protected_replay_keeps_rollout_tokens_inline(recipient):
+    sampler = DeploymentSampler("https://api.example.com", "m", "test")
+    try:
+        sampler.negotiate_routing_matrix_format("parquet_v1", "store", rollout_tokens_supported=True)
+        assert sampler.rollout_tokens_supported
+        sampler.negotiate_routing_matrix_format(
+            "parquet_v1", "store", replay_recipient=recipient, rollout_tokens_supported=True
+        )
+        assert not sampler.rollout_tokens_supported
+        for capture_r3 in (True, False):
+            with pytest.raises(ValueError, match="Protected replay does not support include_rollout_tokens"):
+                await sampler.async_completions_stream(
+                    [1, 2, 3],
+                    max_tokens=2,
+                    logprobs=True,
+                    include_routing_matrix=capture_r3,
+                    include_rollout_tokens=True,
+                )
+
+        payload = _payload(False)
+        payload["choices"][0].update(
+            r3_store_id="store", routing_matrix_format="parquet_v1", routing_references=_rollout_refs(2)
+        )
+
+        async def post(body, headers, timeout):
+            normalized = {k.lower(): v for k, v in headers.items()}
+            assert "x-fireworks-rollout-tokens-format" not in normalized
+            assert "x-fireworks-replay-admission" not in normalized
+            assert normalized["x-fireworks-r3-store-id"] == "cmek-replay-v1:store"
+            assert normalized.get("x-fireworks-replay-recipient") == (None if recipient == "dedicated" else recipient)
+            return httpx.Response(
+                200,
+                content=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n".encode(),
+                request=httpx.Request("POST", "https://api.example.com/inference/v1/completions"),
+            )
+
+        sampler._post_completion = post
+        result = await sampler.sample_with_prompt_tokens_result(
+            [1, 2, 3],
+            max_tokens=2,
+            logprobs=True,
+            include_routing_matrix=True,
+            additional_headers_snapshot={
+                "X-Fireworks-Rollout-Tokens-Format": "parquet_v1",
+                "X-Fireworks-Replay-Recipient": "untrusted",
+                "X-Fireworks-Replay-Admission": "untrusted",
+            },
+        )
+        (completion,) = result.completions
+        assert completion.full_tokens == [1, 2, 3, 4, 5]
+        assert completion.rollout_tokens_references is None
+        assert len(completion.routing_matrices) == 2
+        payload["choices"][0].update(rollout_tokens_format="parquet_v1", rollout_tokens_references=_rollout_refs(5))
+        with pytest.raises(ValueError, match="Protected replay does not support rollout_tokens_references"):
+            sampler._parse_completions_result(payload, [1, 2, 3], None, True, False, False)
+    finally:
+        sampler.close()

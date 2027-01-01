@@ -761,7 +761,8 @@ class TestReviewHardening:
         finally:
             sampler_custom.close()
 
-    def test_sampling_client_pickle_state_tolerates_sampler_without_wif_attr(self) -> None:
+    @pytest.mark.parametrize("legacy_store", [None, "legacy-nfs"])
+    def test_sampling_client_pickle_state_tolerates_sampler_without_wif_attr(self, legacy_store: str | None) -> None:
         from types import SimpleNamespace
 
         stub_sampler = SimpleNamespace(
@@ -769,7 +770,7 @@ class TestReviewHardening:
             model="accounts/a/models/m",
             additional_headers={},
             _request_context={},
-            r3_store_id=None,
+            r3_store_id=legacy_store,
             _r3_binding_required=False,
             api_key="fw_stub",
             tokenizer=None,
@@ -778,6 +779,7 @@ class TestReviewHardening:
         sc.deployment_sampler = stub_sampler  # type: ignore[assignment]
         state = sc._pickle_state()
         assert state.api_key == "fw_stub"
+        assert state.r3_store_id == legacy_store and state.replay_recipient is None
         reducer, args = sc.__reduce__()
         assert callable(reducer)
         assert args[0].api_key == "fw_stub"

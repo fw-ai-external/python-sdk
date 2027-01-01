@@ -431,6 +431,27 @@ def test_snapshot_submit_and_async_variants(connect, fake_rest):
         async_sampler.close()
 
 
+@pytest.mark.parametrize("kind", ["snapshot", "inflight"])
+def test_serverless_save_and_sample_preserves_protected_replay_binding(connect, fake_rest, kind):
+    run = "run-" + "a" * 32
+    _, client, _ = _make_training_client(connect, "serverless", save_path=lambda name: f"test/{run}/{name}")
+    # The trainer already parsed the protected marker into a physical store and recipient.
+    client.routing_matrix_format = "parquet_v1"
+    client.r3_store_id = "store-1"
+    client.supports_rollout_tokens_references = True
+    client._replay_recipient = f"accounts/test/trainingRuns/{run}"
+    sampler = client.save_weights_and_get_sampling_client(kind=kind)
+    try:
+        headers = {}
+        sampler.deployment_sampler._set_shared_storage_headers(headers, None)
+        assert headers["x-fireworks-r3-store-id"] == "cmek-replay-v1:store-1"
+        assert headers["x-fireworks-replay-recipient"] == client.replay_recipient
+        assert not sampler.deployment_sampler.rollout_tokens_supported
+        assert sampler.deployment_sampler.inflight is (kind == "inflight")
+    finally:
+        sampler.close()
+
+
 def test_snapshot_kind_auto_generates_name_and_works_on_serverless(connect, fake_rest):
     _, client, calls = _make_training_client(connect, "serverless", save_path=lambda name: f"test/run-0/{name}")
 
@@ -640,6 +661,50 @@ def test_inflight_does_not_advance_explicit_checkpoint_chain(connect, fake_rest)
     client.save_weights_for_sampler("explicit").result(timeout=5)
     saves = [body for op, body in calls if op == "save_weights_for_sampler"]
     assert [body["checkpoint_type"] for body in saves] == ["base", "base"]
+
+
+@pytest.mark.parametrize("kind", ["snapshot", "inflight"])
+@pytest.mark.parametrize("api", ["sync", "submit", "async"])
+def test_unresolved_replay_binding_precedes_save_and_publication(connect, fake_rest, kind, api):
+    run = "run-" + "a" * 32
+    _, client, calls = _make_training_client(connect, "serverless", save_path=lambda name: f"test/{run}/{name}")
+    client.routing_matrix_format = "parquet_v1"
+    client.r3_store_id = "store-1"
+    lookups = []
+
+    def resolve(model_id):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        lookups.append(loop)
+        return None if len(lookups) == 1 else f"accounts/test/trainingRuns/{run}"
+
+    client._resolve_replay_run = resolve
+
+    def save():
+        if api == "async":
+            return asyncio.run(client.save_weights_and_get_sampling_client_async(kind=kind))
+        if api == "submit":
+            return client.save_weights_and_get_sampling_client_submit(kind=kind).result(timeout=10)
+        return client.save_weights_and_get_sampling_client(kind=kind)
+
+    next_id = client._request_id_counter
+    with pytest.raises(client_mod.TrainingError, match="recipient run name"):
+        save()
+    assert not [op for op, _ in calls if op == "save_weights_for_sampler"]
+    assert not fake_rest.posts
+    assert client._request_id_counter == next_id
+    sampler = save()
+    try:
+        assert lookups == [None, None]
+        assert sampler.deployment_sampler.replay_recipient == f"accounts/test/trainingRuns/{run}"
+        assert len([op for op, _ in calls if op == "save_weights_for_sampler"]) == 1
+        if kind == "inflight":
+            assert sampler.deployment_sampler.min_weight_version == 1
+            assert len(fake_rest.posts) == 1
+    finally:
+        sampler.close()
 
 
 def test_inflight_rest_auth_rejects_legacy_tml_key_before_saving(connect, fake_rest):
