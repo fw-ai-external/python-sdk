@@ -11,11 +11,12 @@ Currently covered families:
 * DeepSeek V4.1, restricted separately without selecting a V4 renderer;
 * GLM-5 / GLM-5.3 / GLM-5.3-Flash / GLM-5.4, restricted by exact selected context,
   model configuration or their shared fast-tokenizer data, not chat identity;
-* Kimi K3 / K3.1 (``kimi_k3`` / ``kimi_k31``), recognized by the shared
-  tiktoken vocabulary digest plus a pinned ``tokenizer_config.json`` digest.
-  The two models ship byte-identical ``tiktoken.model`` vocabularies and
-  equivalent tokenization; their ``encoding_k3.py`` chat encoders are
-  distinct reviewed contracts and are never aliased.
+* Kimi K3 / K3.1 / K3.2 Flash (``kimi_k3`` / ``kimi_k31`` / ``kimi_k32_flash``),
+  recognized by the shared tiktoken vocabulary digest plus a pinned or
+  schema-verified ``tokenizer_config.json``. The three models ship
+  byte-identical ``tiktoken.model`` vocabularies and equivalent tokenization;
+  their XTML chat encoders are distinct reviewed contracts and are never
+  aliased.
 * Qwen, MiniMax, Gemma and Nemotron selected context restricts checkpoint code
   without certifying artifact identity or model compatibility.
 """
@@ -188,38 +189,119 @@ DEEPSEEK_V4_MODEL_NAMES = frozenset(
 )
 
 # ---------------------------------------------------------------------------
-# Kimi K3 / K3.1 (Moonshot AI)
+# Kimi K3 / K3.1 / K3.2 Flash (Moonshot AI)
 # ---------------------------------------------------------------------------
 #
-# Both checkpoints ship a tiktoken vocabulary (``tiktoken.model``) behind a
-# remote-code ``TikTokenTokenizer`` (``auto_map`` on ``tokenizer_config.json``)
-# and no ``tokenizer.json``, so the DeepSeek V4 digest file does not apply.
-# The recognition data signal is the shared vocabulary digest plus a pinned
-# ``tokenizer_config.json`` digest. The checkpoint Python
-# (``tokenization_kimi.py``) is never read for identity and never imported on
-# any path.
+# These checkpoints ship a tiktoken vocabulary (``tiktoken.model``) behind a
+# remote-code tokenizer (``auto_map`` on ``tokenizer_config.json``) and no
+# ``tokenizer.json``, so the DeepSeek V4 digest file does not apply. The
+# recognition data signal is the shared vocabulary digest plus a pinned or
+# schema-verified ``tokenizer_config.json``. Checkpoint Python
+# (``tokenization_kimi.py`` / ``tokenization_kimi_k32_flash.py``) is never read
+# for identity and never imported on any path.
 KIMI_K3_MODEL_TYPE = "kimi_k3"
 KIMI_K31_MODEL_TYPE = "kimi_k31"
-KIMI_K3_K31_MODEL_TYPES = frozenset({KIMI_K3_MODEL_TYPE, KIMI_K31_MODEL_TYPE})
+KIMI_K32_FLASH_MODEL_TYPE = "kimi_k32_flash"
+KIMI_K32_FLASH_TEXT_MODEL_TYPE = "kimi_k32_flash_text"
+KIMI_K32_FLASH_MODEL_TYPES = frozenset({KIMI_K32_FLASH_MODEL_TYPE, KIMI_K32_FLASH_TEXT_MODEL_TYPE})
+KIMI_K3_K31_MODEL_TYPES = frozenset({KIMI_K3_MODEL_TYPE, KIMI_K31_MODEL_TYPE}) | KIMI_K32_FLASH_MODEL_TYPES
 
-# Digest-reviewed Hugging Face repositories, recognized without a read.
+# Reviewed Hugging Face repositories, recognized without a read.
 KIMI_K3_REPOSITORY = "moonshotai/Kimi-K3"
 KIMI_K31_REPOSITORY = "moonshotai/Kimi-K3.1-Pro"
-KIMI_K3_K31_REPOSITORIES = frozenset({KIMI_K3_REPOSITORY, KIMI_K31_REPOSITORY})
+KIMI_K32_FLASH_REPOSITORY = "moonshotai/Kimi-K3.2-Flash"
+KIMI_K3_K31_REPOSITORIES = frozenset({KIMI_K3_REPOSITORY, KIMI_K31_REPOSITORY, KIMI_K32_FLASH_REPOSITORY})
 
-# Byte-identical in ``moonshotai/Kimi-K3@301be1b8`` and
-# ``moonshotai/Kimi-K3.1-Pro@6d0a0202``: one shared BPE vocabulary.
+# Byte-identical across Kimi K3, Kimi K3.1 Pro and Kimi K3.2 Flash: one shared BPE vocabulary.
 KIMI_K3_K31_TIKTOKEN_MODEL_SHA256 = "b6c497a7469b33ced9c38afb1ad6e47f03f5e5dc05f15930799210ec050c5103"
 
-# The reviewed ``tokenizer_config.json`` of each model. Both declare
-# ``TikTokenTokenizer`` with an ``auto_map`` entry, which is exactly the
-# remote-code surface code-free loading bypasses.
+# The reviewed ``tokenizer_config.json`` digests of K3 and K3.1, plus the exact
+# data schema of K3.2 Flash's ``KimiK32FlashTokenizer`` declaration.
 KIMI_K3_TOKENIZER_CONFIG_SHA256 = "5d0803c94db9cd78763499e0956c95fd5a225c14a727e5a6cf5db3f96f010a6e"
 KIMI_K31_TOKENIZER_CONFIG_SHA256 = "9fc322181b8ec44236e148916aea4b6c2467b66ded7bfaff0efe623ad750b852"
 KIMI_K3_K31_TOKENIZER_CONFIG_SHA256 = frozenset({KIMI_K3_TOKENIZER_CONFIG_SHA256, KIMI_K31_TOKENIZER_CONFIG_SHA256})
 
-# Reviewed canonical Kimi K3/K3.1 identifiers (normalized lowercase form):
-# the digest-pinned Hugging Face repositories and the Fireworks resource IDs
+_KIMI_K32_FLASH_ALLOWED_CONFIG_KEYS = frozenset(
+    {
+        "added_tokens_decoder",
+        "additional_special_tokens",
+        "auto_map",
+        "bos_token",
+        "clean_up_tokenization_spaces",
+        "eos_token",
+        "extra_special_tokens",
+        "model_max_length",
+        "pad_token",
+        "tokenizer_class",
+        "unk_token",
+    }
+)
+_KIMI_K3_SPECIAL_TOKEN_CONTENTS = {
+    "163584": ("[BOS]", True),
+    "163585": ("[EOS]", True),
+    "163586": ("<|end_of_msg|>", True),
+    "163587": ("<|open|>", False),
+    "163588": ("<|close|>", False),
+    "163589": ("<|sep|>", False),
+    "163590": ("[start_header_id]", True),
+    "163591": ("[end_header_id]", True),
+    "163593": ("[EOT]", True),
+    "163602": ("<|media_begin|>", True),
+    "163603": ("<|media_content|>", True),
+    "163604": ("<|media_end|>", True),
+    "163605": ("<|media_pad|>", True),
+    "163649": ("<osagent_mode>", True),
+    "163838": ("[UNK]", True),
+    "163839": ("[PAD]", True),
+}
+_KIMI_K3_ADDED_TOKENS_DECODER = {
+    token_id: {
+        "content": content,
+        "lstrip": False,
+        "normalized": False,
+        "rstrip": False,
+        "single_word": False,
+        "special": special,
+    }
+    for token_id, (content, special) in _KIMI_K3_SPECIAL_TOKEN_CONTENTS.items()
+}
+_KIMI_K3_ADDITIONAL_SPECIAL_TOKENS = [
+    "<|end_of_msg|>",
+    "[start_header_id]",
+    "[end_header_id]",
+    "[EOT]",
+    "<|media_begin|>",
+    "<|media_content|>",
+    "<|media_end|>",
+    "<|media_pad|>",
+    "<osagent_mode>",
+]
+
+
+def is_kimi_k32_flash_tokenizer_config(config: Any) -> bool:
+    """Validate the reviewed Kimi K3.2 Flash ``tokenizer_config.json`` data schema."""
+    if not isinstance(config, dict) or not set(config).issubset(_KIMI_K32_FLASH_ALLOWED_CONFIG_KEYS):
+        return False
+    model_max_length = config.get("model_max_length", 0)
+    return (
+        config.get("tokenizer_class") == "KimiK32FlashTokenizer"
+        and config.get("auto_map")
+        == {"AutoTokenizer": ["tokenization_kimi_k32_flash.KimiK32FlashTokenizer", None]}
+        and config.get("bos_token") == "[BOS]"
+        and config.get("eos_token") == "[EOS]"
+        and config.get("unk_token") == "[UNK]"
+        and config.get("pad_token") == "[PAD]"
+        and config.get("clean_up_tokenization_spaces") is False
+        and config.get("added_tokens_decoder") == _KIMI_K3_ADDED_TOKENS_DECODER
+        and config.get("additional_special_tokens") == _KIMI_K3_ADDITIONAL_SPECIAL_TOKENS
+        and config.get("extra_special_tokens", {}) == {}
+        and type(model_max_length) is int
+        and model_max_length > 0
+    )
+
+
+# Reviewed canonical Kimi K3/K3.1/K3.2 Flash identifiers (normalized lowercase form):
+# the reviewed Hugging Face repositories and the Fireworks resource IDs
 # onboarded in the renderer capability registry. Exact membership only, like
 # the DeepSeek V4 names.
 KIMI_K3_MODEL_NAMES = frozenset(
@@ -234,7 +316,14 @@ KIMI_K31_MODEL_NAMES = frozenset(
         "accounts/fireworks/models/kimi-k3p1-pro",
     }
 )
-KIMI_K3_K31_MODEL_NAMES = KIMI_K3_MODEL_NAMES | KIMI_K31_MODEL_NAMES
+KIMI_K32_FLASH_MODEL_NAME = "accounts/fireworks/models/kimi-k3p2-flash"
+KIMI_K32_FLASH_MODEL_NAMES = frozenset(
+    {
+        "moonshotai/kimi-k3.2-flash",
+        KIMI_K32_FLASH_MODEL_NAME,
+    }
+)
+KIMI_K3_K31_MODEL_NAMES = KIMI_K3_MODEL_NAMES | KIMI_K31_MODEL_NAMES | KIMI_K32_FLASH_MODEL_NAMES
 
 
 def is_deepseek_v4_model_name(model_name: str | None) -> bool:
@@ -770,9 +859,11 @@ def _local_kimi_k3_k31_data_matches(root: Path) -> bool:
     profile = config.get("kimi_native_profile")
     if isinstance(profile, str) and profile in KIMI_K3_K31_MODEL_TYPES and (root / "tokenizer.json").is_file():
         return True
+    if _sha256(root / "tiktoken.model") != KIMI_K3_K31_TIKTOKEN_MODEL_SHA256:
+        return False
     return (
-        _sha256(root / "tiktoken.model") == KIMI_K3_K31_TIKTOKEN_MODEL_SHA256
-        and _sha256(root / "tokenizer_config.json") in KIMI_K3_K31_TOKENIZER_CONFIG_SHA256
+        _sha256(root / "tokenizer_config.json") in KIMI_K3_K31_TOKENIZER_CONFIG_SHA256
+        or is_kimi_k32_flash_tokenizer_config(config)
     )
 
 
@@ -791,8 +882,13 @@ def _hub_kimi_k3_k31_data_matches(model: str, *, revision: str | None, local_fil
     vocab_path = _hub_download(model, "tiktoken.model", revision=revision, local_files_only=local_files_only)
     if vocab_path is None or _sha256(vocab_path) != KIMI_K3_K31_TIKTOKEN_MODEL_SHA256:
         return False
-    config_path = _hub_download(model, "tokenizer_config.json", revision=revision, local_files_only=local_files_only)
-    return config_path is not None and _sha256(config_path) in KIMI_K3_K31_TOKENIZER_CONFIG_SHA256
+    if config_path is None:
+        config_path = _hub_download(model, "tokenizer_config.json", revision=revision, local_files_only=local_files_only)
+        config = _read_json(config_path) if config_path is not None else None
+    return config_path is not None and (
+        _sha256(config_path) in KIMI_K3_K31_TOKENIZER_CONFIG_SHA256
+        or is_kimi_k32_flash_tokenizer_config(config)
+    )
 
 
 def _kimi_k3_k31_source_matches(

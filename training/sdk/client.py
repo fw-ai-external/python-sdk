@@ -45,6 +45,8 @@ from fireworks.training.sdk.kimi.k2_identity import get_k2_profile
 from fireworks.training.sdk.tokenizer_identity import (
     GLM54_MODEL_NAME,
     GLM54_REPOSITORY,
+    KIMI_K32_FLASH_MODEL_NAME,
+    KIMI_K32_FLASH_REPOSITORY,
     is_code_free_model_name,
     is_minimax_m2_model_name,
     is_kimi_k3_k31_model_name,
@@ -3943,18 +3945,25 @@ class FiretitanTrainingClient(TrainingClient):
         base_model = getattr(self, "_tokenizer_base_model", None)
         local_base = base_model is not None and os.path.isdir(base_model)
         base_context = None if local_base else base_model
+        kimi_source = (
+            KIMI_K32_FLASH_REPOSITORY
+            if not os.path.isdir(self._tokenizer_model)
+            and self._tokenizer_model.strip().rstrip("/").casefold() == KIMI_K32_FLASH_MODEL_NAME
+            else self._tokenizer_model
+        )
         if (
             is_kimi_k3_k31_model_name(base_context)
             or (local_base and is_kimi_k3_k31_tokenizer_source(base_model, local_files_only=True))
-            or is_kimi_k3_k31_tokenizer_source(self._tokenizer_model)
+            or is_kimi_k3_k31_tokenizer_source(kimi_source)
         ):
-            # Recognized reviewed Kimi K3/K3.1 data: build the id-identical
+            # Recognized reviewed Kimi K3/K3.1/K3.2 Flash data: build the id-identical
             # fast tokenizer from reviewed installed code. Checkpoint Python
-            # (the auto_map TikTokenTokenizer) is never imported, and an
-            # explicit trust_remote_code elsewhere cannot reopen it.
+            # (the auto_map TikTokenTokenizer / KimiK32FlashTokenizer) is never imported,
+            # and an explicit trust_remote_code elsewhere cannot reopen it.
+            # lazy: Kimi native conversion depends on optional tokenizers/transformers.
             from fireworks.training.sdk.kimi.k3 import load_native_tokenizer
 
-            return load_native_tokenizer(self._tokenizer_model)
+            return load_native_tokenizer(kimi_source)
         independent_code_free_context = (
             is_standard_tokenizer_model_name(base_model)
             or is_code_free_model_name(base_context)

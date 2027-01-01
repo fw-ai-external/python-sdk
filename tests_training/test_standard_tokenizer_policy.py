@@ -97,7 +97,15 @@ def test_unrelated_model_uses_installed_k2_reader(monkeypatch: pytest.MonkeyPatc
     assert calls == [(override, {"revision": PROFILES[profile].revision, "profile": profile})]
 
 
-@pytest.mark.parametrize("model", ["moonshotai/Kimi-K3", "moonshotai/Kimi-K3.1-Pro"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "moonshotai/Kimi-K3",
+        "moonshotai/Kimi-K3.1-Pro",
+        "moonshotai/Kimi-K3.2-Flash",
+        "accounts/fireworks/models/kimi-k3p2-flash",
+    ],
+)
 @pytest.mark.parametrize("reader", ["sampling", "training"])
 def test_selected_k3_context_keeps_native_dispatch(monkeypatch: pytest.MonkeyPatch, model: str, reader: str) -> None:
     # lazy: exercise native dispatch without loading tokenizer data or checkpoint code.
@@ -106,6 +114,33 @@ def test_selected_k3_context_keeps_native_dispatch(monkeypatch: pytest.MonkeyPat
     sentinel = object()
     monkeypatch.setattr(kimi_native_tokenizer, "load_native_tokenizer", lambda *_a, **_k: sentinel)
     assert load(reader, model, "Qwen/Qwen3-8B") is sentinel
+
+
+def test_k32_flash_catalog_id_maps_to_hf_repository(monkeypatch: pytest.MonkeyPatch) -> None:
+    # lazy: exercise catalog-ID resolution on both sampling and training readers.
+    from fireworks.training.sdk.kimi import k3 as kimi_native_tokenizer
+
+    seen: list[str] = []
+    sentinel = object()
+
+    def fake_load(source: str, **_kwargs: Any) -> object:
+        seen.append(source)
+        return sentinel
+
+    monkeypatch.setattr(kimi_native_tokenizer, "load_native_tokenizer", fake_load)
+    sampling_client._load_tokenizer_from_model_info.cache_clear()
+    assert (
+        sampling_client._load_tokenizer_from_model_info("acme/base", "accounts/fireworks/models/kimi-k3p2-flash")
+        is sentinel
+    )
+    sampling_client._load_tokenizer_from_model_info.cache_clear()
+    assert sampling_client._load_tokenizer_from_model_info("accounts/fireworks/models/kimi-k3p2-flash") is sentinel
+    assert load("training", "acme/base", "accounts/fireworks/models/kimi-k3p2-flash") is sentinel
+    assert seen == [
+        "moonshotai/Kimi-K3.2-Flash",
+        "moonshotai/Kimi-K3.2-Flash",
+        "moonshotai/Kimi-K3.2-Flash",
+    ]
 
 
 @pytest.mark.parametrize(

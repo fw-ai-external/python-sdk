@@ -20,6 +20,8 @@ from fireworks.training.sdk._core.lib.sidecar import SidecarRPC, SidecarHandle, 
 from fireworks.training.sdk.tokenizer_identity import (
     GLM54_MODEL_NAME,
     GLM54_REPOSITORY,
+    KIMI_K32_FLASH_MODEL_NAME,
+    KIMI_K32_FLASH_REPOSITORY,
     is_code_free_model_name,
     is_minimax_m2_model_name,
     is_kimi_k3_k31_model_name,
@@ -517,6 +519,18 @@ def _get_retry_handler(
     return RetryHandler(config=retry_config, name=name, telemetry=telemetry)
 
 
+def _resolve_catalog_tokenizer_id(source: str | None) -> str | None:
+    """Map Fireworks catalog model IDs to their reviewed Hugging Face repositories."""
+    if not source or Path(source).is_dir():
+        return source
+    lowered = source.strip().rstrip("/").casefold()
+    if lowered == GLM54_MODEL_NAME:
+        return GLM54_REPOSITORY
+    if lowered == KIMI_K32_FLASH_MODEL_NAME:
+        return KIMI_K32_FLASH_REPOSITORY
+    return source
+
+
 @lru_cache(maxsize=32)
 def _load_tokenizer_from_model_info(
     model_name: str, tokenizer_id: str | None = None, *, model_arch: str | None = None
@@ -544,9 +558,13 @@ def _load_tokenizer_from_model_info(
         model_name = model_name.split(":")[0]
     model_context = None if local_model else model_name
 
-    # FireTitan can report the Fireworks base model with no tokenizer ID.
-    if not tokenizer_id and model_context and model_context.casefold() == GLM54_MODEL_NAME:
-        tokenizer_id = GLM54_REPOSITORY
+    # FireTitan can report the Fireworks base model as model_name or tokenizer_id.
+    if not tokenizer_id and model_context:
+        mapped = _resolve_catalog_tokenizer_id(model_context)
+        if mapped != model_context:
+            tokenizer_id = mapped
+    else:
+        tokenizer_id = _resolve_catalog_tokenizer_id(tokenizer_id)
 
     # Use tokenizer_id if provided, otherwise fall back to heuristic logic.
     kwargs = {}
@@ -586,12 +604,19 @@ def _load_tokenizer_from_model_info(
     if (
         is_kimi_k3_k31_model_name(model_context)
         or (local_model and is_kimi_k3_k31_tokenizer_source(model_name, local_files_only=True))
-        or model_arch in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
+        or model_arch
+        in (
+            "KimiK3ForConditionalGeneration",
+            "KimiK31ForConditionalGeneration",
+            "KimiK32FlashForConditionalGeneration",
+            "KimiK32FlashForCausalLM",
+        )
         or is_kimi_k3_k31_tokenizer_source(tokenizer_id, revision=kwargs.get("revision"))
     ):
         # Recognized reviewed Kimi K3/K3.1 data: build the id-identical fast
         # tokenizer from reviewed installed code. Checkpoint Python (the
         # auto_map TikTokenTokenizer) is never imported.
+        # lazy: Kimi native conversion depends on optional tokenizers/transformers.
         from fireworks.training.sdk.kimi.k3 import load_native_tokenizer
 
         return load_native_tokenizer(tokenizer_id, revision=kwargs.get("revision"))

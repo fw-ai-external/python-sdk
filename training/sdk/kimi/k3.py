@@ -25,26 +25,30 @@ from functools import cached_property
 from importlib import import_module
 
 from .encoding import iter_chunks
+from ..tokenizer_identity import is_kimi_k32_flash_tokenizer_config
 
 # Kept for compatibility with earlier cookbook versions.
 KIMI_NATIVE_TOKENIZER_CAPABILITY = "kimi-k3-k31-native-tokenizer/chat-and-saved-bundles-offline-v4"
 
 KIMI_K3_PROFILE = "kimi_k3"
 KIMI_K31_PROFILE = "kimi_k31"
+KIMI_K32_FLASH_PROFILE = "kimi_k32_flash"
 
 KIMI_K3_REPOSITORY = "moonshotai/Kimi-K3"
 KIMI_K3_REVISION = "301be1b88c89c0d3a763da6301352cb8fe399e90"
 KIMI_K31_REPOSITORY = "moonshotai/Kimi-K3.1-Pro"
 KIMI_K31_REVISION = "d9e99b0792a5e93b78ea9bea62a68167e36ddd9e"
+KIMI_K32_FLASH_REPOSITORY = "moonshotai/Kimi-K3.2-Flash"
+KIMI_K32_FLASH_REVISION: str | None = None
 
 _VOCAB_FILE = "tiktoken.model"
 _CONFIG_FILE = "tokenizer_config.json"
 _PROVENANCE_FILE = "tokenization_kimi.py"
+KIMI_K32_FLASH_PROVENANCE_FILE = "tokenization_kimi_k32_flash.py"
 
 # Pinned source files per profile. ``tiktoken.model`` is byte-identical
-# across both; ``tokenizer_config.json`` differs only in formatting, and
-# ``tokenization_kimi.py`` only in formatting (the token pattern is the
-# same), but each profile pins its own reviewed bytes.
+# across K3, K3.1 and K3.2 Flash; each profile verifies its own
+# ``tokenizer_config.json`` and provenance tokenizer module.
 KIMI_K3_SOURCE_SHA256 = {
     _VOCAB_FILE: "b6c497a7469b33ced9c38afb1ad6e47f03f5e5dc05f15930799210ec050c5103",
     _CONFIG_FILE: "5d0803c94db9cd78763499e0956c95fd5a225c14a727e5a6cf5db3f96f010a6e",
@@ -55,23 +59,31 @@ KIMI_K31_SOURCE_SHA256 = {
     _CONFIG_FILE: "9fc322181b8ec44236e148916aea4b6c2467b66ded7bfaff0efe623ad750b852",
     _PROVENANCE_FILE: "204ee39fbf13a6d6608b0d3ca1b4b04a14ac5f0a062a7fdee02e61f5d936f9c6",
 }
+KIMI_K32_FLASH_SOURCE_SHA256 = {
+    _VOCAB_FILE: "b6c497a7469b33ced9c38afb1ad6e47f03f5e5dc05f15930799210ec050c5103",
+    KIMI_K32_FLASH_PROVENANCE_FILE: "a360a9c8c03087c13718c661f4e954579a30aeccab38ebb46bf0ecc46ee0a857",
+}
 KIMI_SOURCE_SHA256_BY_PROFILE = {
     KIMI_K3_PROFILE: KIMI_K3_SOURCE_SHA256,
     KIMI_K31_PROFILE: KIMI_K31_SOURCE_SHA256,
+    KIMI_K32_FLASH_PROFILE: KIMI_K32_FLASH_SOURCE_SHA256,
 }
 KIMI_REPOSITORY_BY_PROFILE = {
     KIMI_K3_PROFILE: KIMI_K3_REPOSITORY,
     KIMI_K31_PROFILE: KIMI_K31_REPOSITORY,
+    KIMI_K32_FLASH_PROFILE: KIMI_K32_FLASH_REPOSITORY,
 }
-KIMI_REVISION_BY_PROFILE = {
+KIMI_REVISION_BY_PROFILE: dict[str, str | None] = {
     KIMI_K3_PROFILE: KIMI_K3_REVISION,
     KIMI_K31_PROFILE: KIMI_K31_REVISION,
+    KIMI_K32_FLASH_PROFILE: KIMI_K32_FLASH_REVISION,
 }
-_PROVENANCE_ONLY_FILES = frozenset({_PROVENANCE_FILE})
+_PROVENANCE_ONLY_FILES = frozenset({_PROVENANCE_FILE, KIMI_K32_FLASH_PROVENANCE_FILE})
 _PROFILE_BY_REPOSITORY = {repository: profile for profile, repository in KIMI_REPOSITORY_BY_PROFILE.items()}
 _ENCODER_MODULES = {
     KIMI_K3_PROFILE: "fireworks.training.sdk._vendored.kimi_k3.encoding_k3",
     KIMI_K31_PROFILE: "fireworks.training.sdk._vendored.kimi_k31.encoding_k3",
+    KIMI_K32_FLASH_PROFILE: "fireworks.training.sdk._vendored.kimi_k32_flash.encoding_k32_flash",
 }
 _PROFILE_KEY = "kimi_native_profile"
 
@@ -161,7 +173,8 @@ class _NativeChatTemplate:
         image_prompts = kwargs.pop("image_prompts", None)
         if is_batched and image_prompts is not None:
             raise ValueError("image_prompts is only supported for one chat.")
-        kwargs.setdefault("thinking_effort", "max")
+        if self.profile != KIMI_K32_FLASH_PROFILE:
+            kwargs.setdefault("thinking_effort", "max")
         batches = [
             self.encoder.build_chat_segments(
                 messages,
@@ -208,13 +221,25 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _verify_k32_flash_config(path: Path) -> str | None:
+    if not path.is_file():
+        return f"{_CONFIG_FILE}: missing"
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"{_CONFIG_FILE}: invalid JSON ({exc})"
+    if not is_kimi_k32_flash_tokenizer_config(parsed):
+        return f"{_CONFIG_FILE}: does not match reviewed Kimi K3.2 Flash tokenizer schema"
+    return None
+
+
 def verify_source_dir(source_dir: str | Path, *, profile: str | None = None) -> str:
     """Fail closed unless every pinned data file is present and every pinned file present is unchanged.
 
-    With ``profile`` unset, either reviewed profile is accepted; the matched
+    With ``profile`` unset, any reviewed profile is accepted; the matched
     profile name is returned. The tiktoken vocabulary digest is shared, so a
-    directory mixing one profile's vocabulary with the other's
-    ``tokenizer_config.json``/``tokenization_kimi.py`` is rejected.
+    directory mixing one profile's vocabulary with another's
+    ``tokenizer_config.json`` or provenance tokenizer module is rejected.
     """
     root = Path(source_dir)
     profiles = [profile] if profile is not None else sorted(KIMI_SOURCE_SHA256_BY_PROFILE)
@@ -231,11 +256,19 @@ def verify_source_dir(source_dir: str | Path, *, profile: str | None = None) -> 
                     problems.append(f"{filename}: missing")
             elif _sha256(path) != expected:
                 problems.append(f"{filename}: sha256 {_sha256(path)} != {expected}")
+        if candidate == KIMI_K32_FLASH_PROFILE:
+            config_problem = _verify_k32_flash_config(root / _CONFIG_FILE)
+            if config_problem is not None:
+                problems.append(config_problem)
+            if (root / _PROVENANCE_FILE).is_file():
+                problems.append(f"{_PROVENANCE_FILE}: unexpected file for {candidate}")
+        elif (root / KIMI_K32_FLASH_PROVENANCE_FILE).is_file():
+            problems.append(f"{KIMI_K32_FLASH_PROVENANCE_FILE}: unexpected file for {candidate}")
         if not problems:
             return candidate
         mismatched[candidate] = problems
     details = "; ".join(f"{name}: " + ", ".join(problems) for name, problems in mismatched.items())
-    raise ValueError(f"Kimi K3/K3.1 tokenizer sources do not match the reviewed pins: {details}")
+    raise ValueError(f"Kimi K3/K3.1/K3.2 Flash tokenizer sources do not match the reviewed pins: {details}")
 
 
 def special_tokens(source_dir: str | Path) -> list[tuple[str, int]]:
@@ -303,7 +336,7 @@ def _download_source(
     from huggingface_hub import constants, snapshot_download
 
     offline = local_files_only or constants.HF_HUB_OFFLINE
-    patterns = [_VOCAB_FILE, "tokenizer.json", _CONFIG_FILE, _PROVENANCE_FILE]
+    patterns = [_VOCAB_FILE, "tokenizer.json", _CONFIG_FILE, _PROVENANCE_FILE, KIMI_K32_FLASH_PROVENANCE_FILE]
     # Offline, the Hub client rejects a cached snapshot that lacks any requested file it has
     # listed, so do not request the provenance-only file a data-only bundle omits.
     if offline:
@@ -399,6 +432,11 @@ __all__ = [
     "KIMI_K31_REPOSITORY",
     "KIMI_K31_REVISION",
     "KIMI_K31_SOURCE_SHA256",
+    "KIMI_K32_FLASH_PROFILE",
+    "KIMI_K32_FLASH_PROVENANCE_FILE",
+    "KIMI_K32_FLASH_REPOSITORY",
+    "KIMI_K32_FLASH_REVISION",
+    "KIMI_K32_FLASH_SOURCE_SHA256",
     "KIMI_NATIVE_TOKENIZER_CAPABILITY",
     "KIMI_NUM_RESERVED_SPECIAL_TOKENS",
     "KIMI_SOURCE_SHA256_BY_PROFILE",

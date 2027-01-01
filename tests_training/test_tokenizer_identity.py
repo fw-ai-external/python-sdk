@@ -643,21 +643,27 @@ def test_unrelated_model_generic_loading_remains_unchanged(monkeypatch):
         # registry-onboarded Fireworks resource IDs.
         ("moonshotai/Kimi-K3", True),
         ("moonshotai/Kimi-K3.1-Pro", True),
+        ("moonshotai/Kimi-K3.2-Flash", True),
         ("accounts/fireworks/models/kimi-k3", True),
         ("accounts/fireworks/models/kimi-k3p1-pro", True),
+        ("accounts/fireworks/models/kimi-k3p2-flash", True),
         # Registry-style normalization: strip, trailing slashes, case.
         ("accounts/fireworks/models/kimi-k3/", True),
         ("MOONSHOTAI/KIMI-K3.1-PRO", True),
+        ("MOONSHOTAI/KIMI-K3.2-FLASH/", True),
         (" moonshotai/Kimi-K3 ", True),
         # The exact architecture model_type strings are independently
         # selected control-plane context.
         ("kimi_k3", True),
         ("kimi_k31", True),
+        ("kimi_k32_flash", True),
+        ("kimi_k32_flash_text", True),
         ("Kimi_K31/", True),
         # Substrings, basenames, ancestors, namespaces and forks never
         # contribute identity.
         ("accounts/team/models/kimi-k3-finetune", False),
         ("accounts/fireworks/models/kimi-k3p1-pro/finetune-x", False),
+        ("accounts/fireworks/models/kimi-k3p2-flash/finetune-x", False),
         ("acme/Kimi-K3", False),
         ("moonshotai/Kimi-K30", False),
         ("accounts/fireworks/models/kimi-k3p10", False),
@@ -689,7 +695,7 @@ def test_kimi_empty_and_missing_inputs_are_not_recognized() -> None:
     assert identity.is_kimi_k3_k31_tokenizer_source("/nonexistent/path/xyz") is False
 
 
-@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31"])
+@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31", "kimi_k32_flash", "kimi_k32_flash_text"])
 def test_kimi_config_model_type_branch(tmp_path: Path, model_type: str) -> None:
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     assert identity.is_kimi_k3_k31_tokenizer_source(str(tmp_path)) is True
@@ -736,12 +742,27 @@ def test_kimi_configless_digest_branch(tmp_path: Path, monkeypatch: pytest.Monke
     assert identity.is_kimi_k3_k31_tokenizer_source(str(tmp_path)) is False
 
 
-def test_kimi_vocab_digest_alone_is_not_enough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both the shared vocabulary and a pinned tokenizer_config must match."""
+def test_kimi_k32_flash_configless_schema_branch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     vocab = tmp_path / "tiktoken.model"
     vocab.write_bytes(b"shared vocab bytes")
-    (tmp_path / "tokenizer_config.json").write_bytes(b"unreviewed config bytes")
+    valid_config = {
+        "added_tokens_decoder": identity._KIMI_K3_ADDED_TOKENS_DECODER,
+        "additional_special_tokens": identity._KIMI_K3_ADDITIONAL_SPECIAL_TOKENS,
+        "auto_map": {"AutoTokenizer": ["tokenization_kimi_k32_flash.KimiK32FlashTokenizer", None]},
+        "bos_token": "[BOS]",
+        "clean_up_tokenization_spaces": False,
+        "eos_token": "[EOS]",
+        "model_max_length": 10485760,
+        "pad_token": "[PAD]",
+        "tokenizer_class": "KimiK32FlashTokenizer",
+        "unk_token": "[UNK]",
+    }
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(valid_config, indent=2))
     monkeypatch.setattr(identity, "KIMI_K3_K31_TIKTOKEN_MODEL_SHA256", hashlib.sha256(vocab.read_bytes()).hexdigest())
+    assert identity.is_kimi_k3_k31_tokenizer_source(str(tmp_path)) is True
+    assert identity.requires_code_free_tokenizer_loading(str(tmp_path)) is True
+    tampered = {**valid_config, "tokenizer_class": "TamperedTokenizer"}
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(tampered))
     assert identity.is_kimi_k3_k31_tokenizer_source(str(tmp_path)) is False
 
 
