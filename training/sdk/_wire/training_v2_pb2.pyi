@@ -222,7 +222,7 @@ class ConfigMap(_message.Message):
     def __init__(self, values: _Optional[_Mapping[str, ConfigValue]] = ...) -> None: ...
 
 class TrainingRequest(_message.Message):
-    __slots__ = ("seq_id", "data", "loss_fn", "loss_fn_config")
+    __slots__ = ("seq_id", "data", "loss_fn", "loss_fn_config", "pretrain_step")
     class LossFnConfigEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -237,16 +237,19 @@ class TrainingRequest(_message.Message):
     DATA_FIELD_NUMBER: _ClassVar[int]
     LOSS_FN_FIELD_NUMBER: _ClassVar[int]
     LOSS_FN_CONFIG_FIELD_NUMBER: _ClassVar[int]
+    PRETRAIN_STEP_FIELD_NUMBER: _ClassVar[int]
     seq_id: int
     data: _containers.RepeatedCompositeFieldContainer[Datum]
     loss_fn: str
     loss_fn_config: _containers.MessageMap[str, ConfigValue]
+    pretrain_step: int
     def __init__(
         self,
         seq_id: _Optional[int] = ...,
         data: _Optional[_Iterable[_Union[Datum, _Mapping]]] = ...,
         loss_fn: _Optional[str] = ...,
         loss_fn_config: _Optional[_Mapping[str, ConfigValue]] = ...,
+        pretrain_step: _Optional[int] = ...,
     ) -> None: ...
 
 class CustomLossInput(_message.Message):
@@ -610,6 +613,7 @@ class GetInfoResponse(_message.Message):
         "supports_router_replay",
         "loss_capabilities",
         "supports_rollout_tokens_references",
+        "supports_pretrain_steps",
     )
     MODEL_ID_FIELD_NUMBER: _ClassVar[int]
     MODEL_NAME_FIELD_NUMBER: _ClassVar[int]
@@ -620,6 +624,7 @@ class GetInfoResponse(_message.Message):
     SUPPORTS_ROUTER_REPLAY_FIELD_NUMBER: _ClassVar[int]
     LOSS_CAPABILITIES_FIELD_NUMBER: _ClassVar[int]
     SUPPORTS_ROLLOUT_TOKENS_REFERENCES_FIELD_NUMBER: _ClassVar[int]
+    SUPPORTS_PRETRAIN_STEPS_FIELD_NUMBER: _ClassVar[int]
     model_id: str
     model_name: str
     architecture: str
@@ -629,6 +634,7 @@ class GetInfoResponse(_message.Message):
     supports_router_replay: bool
     loss_capabilities: LossCapabilities
     supports_rollout_tokens_references: bool
+    supports_pretrain_steps: bool
     def __init__(
         self,
         model_id: _Optional[str] = ...,
@@ -640,6 +646,7 @@ class GetInfoResponse(_message.Message):
         supports_router_replay: bool = ...,
         loss_capabilities: _Optional[_Union[LossCapabilities, _Mapping]] = ...,
         supports_rollout_tokens_references: bool = ...,
+        supports_pretrain_steps: bool = ...,
     ) -> None: ...
 
 class UnloadModelRequest(_message.Message):
