@@ -614,6 +614,7 @@ class GetInfoResponse(_message.Message):
         "loss_capabilities",
         "supports_rollout_tokens_references",
         "supports_pretrain_steps",
+        "next_step",
     )
     MODEL_ID_FIELD_NUMBER: _ClassVar[int]
     MODEL_NAME_FIELD_NUMBER: _ClassVar[int]
@@ -625,6 +626,7 @@ class GetInfoResponse(_message.Message):
     LOSS_CAPABILITIES_FIELD_NUMBER: _ClassVar[int]
     SUPPORTS_ROLLOUT_TOKENS_REFERENCES_FIELD_NUMBER: _ClassVar[int]
     SUPPORTS_PRETRAIN_STEPS_FIELD_NUMBER: _ClassVar[int]
+    NEXT_STEP_FIELD_NUMBER: _ClassVar[int]
     model_id: str
     model_name: str
     architecture: str
@@ -635,6 +637,7 @@ class GetInfoResponse(_message.Message):
     loss_capabilities: LossCapabilities
     supports_rollout_tokens_references: bool
     supports_pretrain_steps: bool
+    next_step: int
     def __init__(
         self,
         model_id: _Optional[str] = ...,
@@ -647,6 +650,7 @@ class GetInfoResponse(_message.Message):
         loss_capabilities: _Optional[_Union[LossCapabilities, _Mapping]] = ...,
         supports_rollout_tokens_references: bool = ...,
         supports_pretrain_steps: bool = ...,
+        next_step: _Optional[int] = ...,
     ) -> None: ...
 
 class UnloadModelRequest(_message.Message):
@@ -779,11 +783,33 @@ class SaveWeightsRequest(_message.Message):
         self, seq_id: _Optional[int] = ..., path: _Optional[str] = ..., ttl_seconds: _Optional[int] = ...
     ) -> None: ...
 
+class PretrainPoint(_message.Message):
+    __slots__ = ("step", "doc", "offset", "identity")
+    STEP_FIELD_NUMBER: _ClassVar[int]
+    DOC_FIELD_NUMBER: _ClassVar[int]
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    IDENTITY_FIELD_NUMBER: _ClassVar[int]
+    step: int
+    doc: int
+    offset: int
+    identity: str
+    def __init__(
+        self,
+        step: _Optional[int] = ...,
+        doc: _Optional[int] = ...,
+        offset: _Optional[int] = ...,
+        identity: _Optional[str] = ...,
+    ) -> None: ...
+
 class SaveWeightsResult(_message.Message):
-    __slots__ = ("path",)
+    __slots__ = ("path", "pretrain")
     PATH_FIELD_NUMBER: _ClassVar[int]
+    PRETRAIN_FIELD_NUMBER: _ClassVar[int]
     path: str
-    def __init__(self, path: _Optional[str] = ...) -> None: ...
+    pretrain: PretrainPoint
+    def __init__(
+        self, path: _Optional[str] = ..., pretrain: _Optional[_Union[PretrainPoint, _Mapping]] = ...
+    ) -> None: ...
 
 class DecisionCalibration(_message.Message):
     __slots__ = ("contract", "objective", "temperature", "fit_rows", "metrics")
@@ -908,10 +934,14 @@ class LoadWeightsRequest(_message.Message):
     def __init__(self, seq_id: _Optional[int] = ..., path: _Optional[str] = ..., optimizer: bool = ...) -> None: ...
 
 class LoadWeightsResult(_message.Message):
-    __slots__ = ("path",)
+    __slots__ = ("path", "pretrain")
     PATH_FIELD_NUMBER: _ClassVar[int]
+    PRETRAIN_FIELD_NUMBER: _ClassVar[int]
     path: str
-    def __init__(self, path: _Optional[str] = ...) -> None: ...
+    pretrain: PretrainPoint
+    def __init__(
+        self, path: _Optional[str] = ..., pretrain: _Optional[_Union[PretrainPoint, _Mapping]] = ...
+    ) -> None: ...
 
 class LoadAdapterRequest(_message.Message):
     __slots__ = ("seq_id", "adapter_path")
