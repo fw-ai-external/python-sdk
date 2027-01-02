@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import base64
 import pickle
 import asyncio
@@ -18,7 +19,7 @@ import torch
 import pytest
 
 from fireworks.training.sdk import types
-from fireworks.training.sdk._core import TrainingClient as CoreTrainingClient
+from fireworks.training.sdk._core import TrainingError, TrainingClient as CoreTrainingClient
 from fireworks.training.sdk.client import (
     FIRETITAN_TINKER_CLIENT_CONFIG,
     PARALLEL_CHUNK_SEND_CONCURRENCY_ENV,
@@ -1562,9 +1563,11 @@ class TestFiretitanServiceClientManagedCompat:
         svc = FiretitanServiceClient.from_firetitan_config(
             api_key="fw-key",
             base_model="model-a",
-            optimizer=(types.DimuonOptimizerConfig() if trainer == "dimuon" else types.AdamOptimizerConfig())
-            if trainer is not None
-            else None,
+            optimizer=(
+                (types.DimuonOptimizerConfig() if trainer == "dimuon" else types.AdamOptimizerConfig())
+                if trainer is not None
+                else None
+            ),
             **capacity,
         )
         svc._ensure_managed_handle = MagicMock()
@@ -1640,7 +1643,9 @@ class TestFiretitanServiceClientManagedCompat:
             32,
             128,
         ]
-        assert [call.kwargs["projection_head_dim"] for call in inner_service.create_training_client.call_args_list] == [
+        assert [
+            call.kwargs["projection_head_dim"] for call in inner_service.create_training_client.call_args_list
+        ] == [
             1,
             1,
             1,
@@ -2731,6 +2736,186 @@ class TestFiretitanServiceClientManagedCompat:
         finally:
             sampler.close()
 
+    @pytest.mark.parametrize("marker", ["", "store", "pooled:", "unknown:store", "dedicated:cmek-replay-v1:store"])
+    def test_trainer_requires_a_scoped_protected_store(self, marker):
+        with pytest.raises(TrainingError, match="Invalid protected replay store"):
+            FiretitanTrainingClient(
+                SimpleNamespace(get_session_id=lambda: "ts", _client_config=None),
+                0,
+                "model",
+                routing_matrix_format="parquet_v1",
+                r3_store_id="cmek-replay-v1:" + marker,
+            )
+
+    def test_pooled_replay_retries_account_lookup_without_recreating_run(self):
+        svc = self._standalone_sampler_service()
+        svc.holder._client_config = None
+        account = "test-account"
+        run = "run-" + "b" * 32
+        source = "run-" + "a" * 32
+        model_id = f"{run}:train:0"
+        recipient = f"accounts/{account}/trainingRuns/{run}"
+        with patch.object(svc, "_resolved_account_id", side_effect=[None, None, account]) as lookup:
+            # CreateModel already succeeded. Keep its durable run ID even when
+            # the optional account lookup fails immediately after creation.
+            trainer = FiretitanTrainingClient(
+                svc.holder,
+                0,
+                model_id,
+                run_name=svc._serverless_run_name(model_id),
+                resolve_run_name=svc._serverless_run_name,
+                routing_matrix_format="parquet_v1",
+                r3_store_id="cmek-replay-v1:pooled:store-1",
+                supports_rollout_tokens_references=True,
+            )
+            assert trainer.run_id == run
+            assert trainer.run_name is None
+            assert not trainer.supports_rollout_tokens_references
+            assert lookup.call_count == 1
+            with pytest.raises(TrainingError, match="recipient run name"):
+                trainer._bind_replay_store(SimpleNamespace())
+            path = f"accounts/{account}/trainingSessions/ts-remote456/checkpoints/{account}/{source}/step-2"
+            sampler = svc.create_sampling_client(model_path=path, training_client=trainer)
+            try:
+                assert sampler.deployment_sampler.replay_recipient == recipient
+                assert trainer.run_name == trainer.replay_recipient == recipient
+                assert lookup.call_count == 3
+            finally:
+                sampler.close()
+
+    def test_pooled_replay_requires_run_and_preserves_regional_store(self):
+        from fireworks.training.sdk.sampling import DeploymentSampler
+
+        store = "US_VIRGINIA_1_DEV:/mnt/checkpoints/lane"
+        marker = "cmek-replay-v1:"
+        with pytest.raises(TrainingError, match="recipient run name"):
+            FiretitanTrainingClient(
+                SimpleNamespace(get_session_id=lambda: "ts", _client_config=None),
+                0,
+                "model",
+                routing_matrix_format="parquet_v1",
+                r3_store_id=marker + "pooled:" + store,
+            )
+        for recipient in ("dedicated", "accounts/test-account/trainingRuns/run-b"):
+            ds = DeploymentSampler.__new__(DeploymentSampler)
+            ds.negotiate_routing_matrix_format("parquet_v1", marker + store, replay_recipient=recipient)
+            assert ds.r3_store_id == store
+            assert ds.negotiated_replay_store == marker + store
+            with pytest.raises(ValueError):
+                ds.negotiate_routing_matrix_format("parquet_v1", None, replay_recipient=recipient)
+            assert ds.r3_store_id == store
+
+    @pytest.mark.parametrize(("scope", "recipient_letter"), [("pooled", "a"), ("pooled", "b"), ("dedicated", "b")])
+    def test_explicit_replay_binding_uses_recipient_for_adapter_a(self, scope, recipient_letter):
+        from fireworks.training.sdk._wire.negotiation import WireState
+
+        account = "test-account"
+        run_a = "run-" + "a" * 32
+        run_b = "run-" + recipient_letter * 32
+        recipient = f"accounts/{account}/trainingRuns/{run_b}"
+        svc = self._standalone_sampler_service()
+        svc.holder._client_config = None
+        trainer = FiretitanTrainingClient(
+            svc.holder,
+            0,
+            run_b + ":train:0",
+            run_name=recipient,
+            comms="v2",
+            routing_matrix_format="parquet_v1",
+            r3_store_id=f"cmek-replay-v1:{scope}:store-1",
+            supports_rollout_tokens_references=True,
+        )
+        assert not trainer.supports_rollout_tokens_references
+        with pytest.raises(ValueError, match="Protected replay does not support rollout_tokens_references"):
+            trainer._validate_replay_references(
+                [SimpleNamespace(model_input=SimpleNamespace(rollout_tokens_references={}))]
+            )
+        path = f"accounts/{account}/trainingSessions/ts-remote456/checkpoints/{account}/{run_a}/step-2"
+        if scope == "pooled":
+            # Use the same adapter on an unprotected sibling. No replay
+            # credential or marked store may leak between the two clients.
+            plain = FiretitanTrainingClient(
+                svc.holder,
+                1,
+                "run-" + "c" * 32 + ":train:0",
+                run_name=f"accounts/{account}/trainingRuns/run-{'c' * 32}",
+                routing_matrix_format="parquet_v1",
+                comms="v2",
+                r3_store_id="store-1",
+                supports_rollout_tokens_references=True,
+            )
+            # The plaintext control only advertises token files on the v2 wire.
+            plain._wire_state = WireState(wire="v2")
+            sampler = svc.create_sampling_client(model_path=path, training_client=trainer)
+            other = svc.create_sampling_client(model_path=path, training_client=plain)
+            try:
+                headers = {}
+                other.deployment_sampler._set_shared_storage_headers(headers, None)
+                assert headers == {"x-fireworks-r3-store-id": "store-1"}
+                assert other.deployment_sampler.rollout_tokens_supported
+                assert sampler.deployment_sampler.replay_recipient == recipient
+            finally:
+                other.close()
+        else:
+            # A dedicated job has a bound deployment. Its store cannot stand in for
+            # a recipient run on the pooled session route, even for the same account.
+            with pytest.raises(ValueError, match="dedicated sampler"):
+                svc.create_sampling_client(model_path=path, training_client=trainer)
+            dedicated = FiretitanSamplingClient.create(
+                inference_url="https://api.example.com",
+                model=f"accounts/{account}/deployments/dep-a",
+                api_key="fw_test",
+            )
+            try:
+                sampler = svc.create_sampling_client(
+                    deployment_sampler=dedicated.deployment_sampler, training_client=trainer
+                )
+            finally:
+                dedicated.close()
+        try:
+            handle = sampler.get_sampler_handle()
+            restored = FiretitanSamplingClient.from_sampler_handle(handle, api_key="fw_worker")
+            try:
+                for instance in (sampler, restored):
+                    ds = instance.deployment_sampler
+                    assert not ds.rollout_tokens_supported
+                    if scope == "pooled":
+                        assert run_a in ds.model
+                        assert ds.base_url == svc._training_base_url
+                    else:
+                        assert ds.model == f"accounts/{account}/deployments/dep-a"
+                        assert ds.base_url == "https://api.example.com"
+                    headers = {}
+                    ds._set_shared_storage_headers(headers, None)
+                    assert headers["x-fireworks-r3-store-id"] == "cmek-replay-v1:store-1"
+                    assert headers.get("x-fireworks-replay-recipient") == (recipient if scope == "pooled" else None)
+                    # The raw trainer advertisement and a serialized binding must agree.
+                    binding = ds.replay_recipient
+                    ds.negotiate_routing_matrix_format(
+                        "parquet_v1", f"cmek-replay-v1:{scope}:store-1", replay_recipient=binding
+                    )
+                    assert ds.r3_store_id == "store-1"
+                    wrong_scope = "dedicated" if scope == "pooled" else "pooled"
+                    with pytest.raises(ValueError, match="scope"):
+                        ds.negotiate_routing_matrix_format(
+                            "parquet_v1", f"cmek-replay-v1:{wrong_scope}:store-2", replay_recipient=binding
+                        )
+                    with pytest.raises(ValueError, match="bound training recipient"):
+                        ds.negotiate_routing_matrix_format("parquet_v1", "cmek-replay-v1:wrong-store")
+                    after = {}
+                    ds._set_shared_storage_headers(after, None)
+                    assert after == headers
+                damaged = json.loads(base64.urlsafe_b64decode(handle))
+                damaged.pop("replay_recipient")
+                with pytest.raises(ValueError, match="bound training recipient"):
+                    FiretitanSamplingClient.from_sampler_handle(
+                        base64.urlsafe_b64encode(json.dumps(damaged).encode()).decode(), api_key="fw_worker"
+                    )
+            finally:
+                restored.close()
+        finally:
+            sampler.close()
+
     def test_create_sampling_client_account_qualified_path_skips_account_lookup(self):
         svc = FiretitanServiceClient.__new__(FiretitanServiceClient)
         svc._sampler_backend = None
@@ -2929,9 +3114,13 @@ class TestTrainingClientSamplingHelpers:
         actual_name = f"{name}-test1234"
         result = SaveSamplerResult(path=actual_name, snapshot_name=actual_name)
 
+        def run_submit(coro):
+            out = asyncio.run(coro)
+            return SimpleNamespace(result=lambda: out)
+
         with (
-            patch.object(client, "_save_sampler_snapshot", new=MagicMock(return_value=result)) as save,
-            patch.object(client, "_submit_operation", return_value=SimpleNamespace(result=lambda: result)),
+            patch.object(client, "_save_sampler_snapshot", new=AsyncMock(return_value=result)) as save,
+            patch.object(client, "_submit_operation", side_effect=run_submit),
         ):
             assert client.save_weights_for_sampler(name).result().path == actual_name
         assert save.call_args.args == (actual_name,)
@@ -2964,23 +3153,39 @@ class TestTrainingClientSamplingHelpers:
 
     def test_save_weights_for_sampler_passes_checkpoint_override(self):
         client = self._make_client()
-        with patch.object(
-            client,
-            "save_weights_for_sampler_ext",
-            return_value=SaveSamplerResult(path="raw/path", snapshot_name="step-1-test1234"),
-        ) as save_ext:
+        client.session_id = "test1234"
+        client._saved_sampler_names = set()
+        result = SaveSamplerResult(path="raw/path", snapshot_name="step-1-test1234")
+
+        def run_submit(coro):
+            out = asyncio.run(coro)
+            return SimpleNamespace(result=lambda: out)
+
+        with (
+            patch.object(client, "_save_sampler_snapshot", new=AsyncMock(return_value=result)) as save,
+            patch.object(client, "_submit_operation", side_effect=run_submit),
+        ):
             future = client.save_weights_for_sampler("step-1", checkpoint_type="base")
 
         assert future.result().path == "raw/path"
-        save_ext.assert_called_once_with("step-1", checkpoint_type="base", ttl_seconds=None)
+        assert save.call_args.args == ("step-1-test1234",)
+        assert save.call_args.kwargs["resolved_checkpoint_type"] == "base"
+        assert save.call_args.kwargs["ttl_seconds"] is None
 
     def test_save_weights_for_sampler_passes_export_precision(self):
         client = self._make_client()
-        with patch.object(
-            client,
-            "save_weights_for_sampler_ext",
-            return_value=SaveSamplerResult(path="raw/path", snapshot_name="merged-test1234"),
-        ) as save_ext:
+        client.session_id = "test1234"
+        client._saved_sampler_names = set()
+        result = SaveSamplerResult(path="raw/path", snapshot_name="merged-test1234")
+
+        def run_submit(coro):
+            out = asyncio.run(coro)
+            return SimpleNamespace(result=lambda: out)
+
+        with (
+            patch.object(client, "_save_sampler_snapshot", new=AsyncMock(return_value=result)) as save,
+            patch.object(client, "_submit_operation", side_effect=run_submit),
+        ):
             future = client.save_weights_for_sampler(
                 "merged",
                 checkpoint_type="merged_base",
@@ -2988,28 +3193,34 @@ class TestTrainingClientSamplingHelpers:
             )
 
         assert future.result().path == "raw/path"
-        save_ext.assert_called_once_with(
-            "merged",
-            checkpoint_type="merged_base",
-            ttl_seconds=None,
-            export_precision="nvfp4",
-        )
+        assert save.call_args.args == ("merged-test1234",)
+        assert save.call_args.kwargs["resolved_checkpoint_type"] == "merged_base"
+        assert save.call_args.kwargs["resolved_export_precision"] == "nvfp4"
 
     def test_save_weights_for_sampler_passes_export_rounding(self):
         client = self._make_client()
-        with patch.object(
-            client,
-            "save_weights_for_sampler_ext",
-            return_value=SaveSamplerResult(path="raw/path", snapshot_name="merged-test1234"),
-        ) as save_ext:
-            client.save_weights_for_sampler("merged", checkpoint_type="merged_base", export_rounding="nearest")
+        client.session_id = "test1234"
+        client._saved_sampler_names = set()
+        result = SaveSamplerResult(path="raw/path", snapshot_name="merged-test1234")
 
-        save_ext.assert_called_once_with(
-            "merged",
-            checkpoint_type="merged_base",
-            ttl_seconds=None,
-            export_rounding="nearest",
-        )
+        def run_submit(coro):
+            out = asyncio.run(coro)
+            return SimpleNamespace(result=lambda: out)
+
+        with (
+            patch.object(client, "_save_sampler_snapshot", new=AsyncMock(return_value=result)) as save,
+            patch.object(client, "_submit_operation", side_effect=run_submit),
+        ):
+            future = client.save_weights_for_sampler(
+                "merged",
+                checkpoint_type="merged_base",
+                export_rounding="nearest",
+            )
+
+        assert future.result().path == "raw/path"
+        assert save.call_args.args == ("merged-test1234",)
+        assert save.call_args.kwargs["resolved_checkpoint_type"] == "merged_base"
+        assert save.call_args.kwargs["resolved_export_rounding"] == "nearest"
 
     def test_save_weights_for_sampler_rejects_rounding_without_merged_base(self):
         client = self._make_client()
@@ -3972,7 +4183,9 @@ class TestCreateTrainingClientInitMethod:
                 return False
 
         svc.holder.aclient.return_value = _ClientContext()
-        svc.holder.run_coroutine_threadsafe.side_effect = lambda coro: SimpleNamespace(result=lambda: asyncio.run(coro))
+        svc.holder.run_coroutine_threadsafe.side_effect = lambda coro: SimpleNamespace(
+            result=lambda: asyncio.run(coro)
+        )
         return svc, requests
 
     @classmethod

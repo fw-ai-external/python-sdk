@@ -8,9 +8,27 @@ from dataclasses import dataclass
 
 RoutingMatrixFormat = Literal["parquet_v1"]
 R3_STORE_HEADER = "x-fireworks-r3-store-id"
+REPLAY_RECIPIENT_HEADER = "x-fireworks-replay-recipient"
+REPLAY_ADMISSION_HEADER = "x-fireworks-replay-admission"
 R3_TTL_HEADER = "x-fireworks-r3-ttl-seconds"
 ROLLOUT_TOKENS_FORMAT_HEADER = "x-fireworks-rollout-tokens-format"
 _CANONICAL_UUID_RE = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+PROTECTED_STORE_PREFIX = "cmek-replay-v1:"
+
+
+def parse_protected_store(store_id: str | None) -> tuple[str | None, str] | None:
+    """Trainer advertisements include a scope. Saved sampler bindings carry the recipient separately."""
+    if not store_id or not store_id.startswith(PROTECTED_STORE_PREFIX):
+        return None
+    marker = store_id.removeprefix(PROTECTED_STORE_PREFIX)
+    scope, sep, physical = marker.partition(":")
+    # A serialized sampler carries the wire marker plus the physical store.
+    # The regional store itself includes a colon (REGION:/mount/path).
+    if marker and (not sep or (scope and scope not in {"dedicated", "pooled"} and physical.startswith("/"))):
+        return None, marker
+    if scope not in {"pooled", "dedicated"} or not physical or physical.startswith(PROTECTED_STORE_PREFIX):
+        raise ValueError("Invalid protected replay store")
+    return scope, physical
 
 
 @dataclass(frozen=True)

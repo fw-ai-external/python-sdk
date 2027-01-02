@@ -44,10 +44,14 @@ from fireworks.training.sdk.errors import (
 from fireworks.training.sdk.routing import (
     R3_TTL_HEADER,
     R3_STORE_HEADER,
+    PROTECTED_STORE_PREFIX,
+    REPLAY_ADMISSION_HEADER,
+    REPLAY_RECIPIENT_HEADER,
     ROLLOUT_TOKENS_FORMAT_HEADER,
     RoutingReferences,
     RoutingMatrixFormat,
     routing_has_gaps,
+    parse_protected_store,
     validate_rollout_tokens_references,
 )
 from fireworks.training.sdk._constants import (
@@ -126,9 +130,7 @@ class _CompletionBody:
 
 
 @contextmanager
-def _sampling_response_evidence(
-    response: httpx.Response, prompt: list[int], body: _CompletionBody
-) -> Iterator[None]:
+def _sampling_response_evidence(response: httpx.Response, prompt: list[int], body: _CompletionBody) -> Iterator[None]:
     """Keep HTTP-200 stream decoding failures distinct from transport failures."""
     try:
         yield
@@ -388,6 +390,10 @@ class DeploymentSampler(_RestClient):
             print(c.text, len(c.full_tokens), c.finish_reason)
     """
 
+    # Preserve the defaults for instances deserialized from an older SDK.
+    _r3_binding_required = False
+    replay_recipient: str | None = None
+
     def __init__(
         self,
         inference_url: str,
@@ -454,16 +460,40 @@ class DeploymentSampler(_RestClient):
         bound._free_tier_rate_limit_notice = self._free_tier_rate_limit_notice
         return bound
 
+    def _validate_replay_endpoint(self, recipient: str | None) -> None:
+        if recipient == "dedicated" and _is_serverless_gateway_url(getattr(self, "base_url", "")):
+            raise ValueError("Protected replay for a dedicated trainer requires its dedicated sampler deployment")
+
     def negotiate_routing_matrix_format(
         self,
         trainer_format: RoutingMatrixFormat | None,
         store_id: str | None,
         *,
         rollout_tokens_supported: bool = False,
+        replay_recipient: str | None = None,
     ) -> None:
         """Bind the trainer's shared store when it supports Parquet replay."""
-        self.r3_store_id = store_id if trainer_format == "parquet_v1" else None
-        self._rollout_tokens_supported = bool(rollout_tokens_supported) and bool(self.r3_store_id)
+        physical = store_id if trainer_format == "parquet_v1" else None
+        if replay_recipient and not physical:
+            raise ValueError("Protected replay requires a physical Parquet store")
+        if protected := parse_protected_store(physical):
+            scope, physical = protected
+            if not replay_recipient:
+                raise ValueError("Protected replay requires the bound training recipient")
+            if scope is not None and (scope == "dedicated") != (replay_recipient == "dedicated"):
+                raise ValueError("Protected replay store scope does not match the training recipient")
+        self._validate_replay_endpoint(replay_recipient)
+        # A failed rebind must not pair a new store with the previous recipient.
+        self.r3_store_id = physical
+        self.replay_recipient = replay_recipient if physical else None
+        self._rollout_tokens_supported = bool(rollout_tokens_supported and physical and not self.replay_recipient)
+
+    @property
+    def negotiated_replay_store(self) -> str | None:
+        """Keep the protected version marker across processes and SDK upgrades."""
+        if self.replay_recipient and self.r3_store_id:
+            return PROTECTED_STORE_PREFIX + self.r3_store_id
+        return self.r3_store_id
 
     @property
     def routing_matrix_format(self) -> RoutingMatrixFormat | None:
@@ -477,9 +507,7 @@ class DeploymentSampler(_RestClient):
     @staticmethod
     def _parquet_capture_requested(kwargs: Mapping[str, Any]) -> bool:
         return bool(
-            kwargs.get("top_sampling_logprobs")
-            or kwargs.get("sample_extra_tokens")
-            or kwargs.get("sampling_mask")
+            kwargs.get("top_sampling_logprobs") or kwargs.get("sample_extra_tokens") or kwargs.get("sampling_mask")
         )
 
     @staticmethod
@@ -505,7 +533,11 @@ class DeploymentSampler(_RestClient):
             raise ValueError("sampling_mask must request shared-storage capture")
 
     def _set_shared_storage_headers(self, headers: dict[str, str], r3_ttl_seconds: int | None) -> None:
-        headers[R3_STORE_HEADER] = self.r3_store_id
+        self._validate_replay_endpoint(self.replay_recipient)
+        headers[R3_STORE_HEADER] = self.negotiated_replay_store
+        # Dedicated trainers select their job from the mounted deployment binding.
+        if self.replay_recipient and self.replay_recipient != "dedicated":
+            headers[REPLAY_RECIPIENT_HEADER] = self.replay_recipient
         if r3_ttl_seconds is not None:
             headers[R3_TTL_HEADER] = str(r3_ttl_seconds)
 
@@ -583,9 +615,7 @@ class DeploymentSampler(_RestClient):
             for field in ("top_sampling_logprobs", "top_sampling_format", "sampling_mask", "sample_extra_format")
         )
 
-    async def _post_completion(
-        self, payload: dict, headers: Mapping[str, str], timeout: float
-    ) -> httpx.Response:
+    async def _post_completion(self, payload: dict, headers: Mapping[str, str], timeout: float) -> httpx.Response:
         client = self._get_async_client()
         url = f"{self.base_url}/inference/v1/completions"
         prompt = payload.get("prompt")
@@ -648,7 +678,7 @@ class DeploymentSampler(_RestClient):
         ``include_rollout_tokens=True`` requests Parquet rollout-token capture
         in the trainer's shared store (requires ``logprobs=True`` and a
         trainer-bound sampler; incompatible with multimodal ``images``,
-        speculative ``prediction``/``speculation``, and ``return_token_ids_only``).
+        speculative ``prediction``/``speculation``, protected replay, and ``return_token_ids_only``).
 
         Positive probability-head and extra-draw widths capture training data
         in the trainer's shared store. Enable the support mask with sampling_mask.
@@ -706,12 +736,21 @@ class DeploymentSampler(_RestClient):
         headers = {
             key: value
             for key, value in headers.items()
-            if key.lower() not in (R3_STORE_HEADER, R3_TTL_HEADER, ROLLOUT_TOKENS_FORMAT_HEADER)
+            if key.lower()
+            not in (
+                R3_STORE_HEADER,
+                R3_TTL_HEADER,
+                ROLLOUT_TOKENS_FORMAT_HEADER,
+                REPLAY_RECIPIENT_HEADER,
+                REPLAY_ADMISSION_HEADER,
+            )
         }
         if parquet_capture:
             self._validate_parquet_capture_request(payload)
             self._set_shared_storage_headers(headers, r3_ttl_seconds)
         if include_rollout_tokens:
+            if self.replay_recipient:
+                raise ValueError("Protected replay does not support include_rollout_tokens")
             if payload.get("logprobs") is not True:
                 raise ValueError(
                     f"include_rollout_tokens=True requires logprobs=True; got logprobs={payload.get('logprobs')!r}"
@@ -867,8 +906,7 @@ class DeploymentSampler(_RestClient):
                         if not isinstance(content, list) or len(content) != len(token_ids):
                             raise _SSEProtocolError("completion token IDs and logprobs are not aligned")
                         if any(
-                            not isinstance(row, dict)
-                            or (row.get("token_id") is not None and row["token_id"] != token)
+                            not isinstance(row, dict) or (row.get("token_id") is not None and row["token_id"] != token)
                             for token, row in zip(token_ids, content)
                         ):
                             raise _SSEProtocolError("completion token IDs disagree with logprob token IDs")
@@ -997,7 +1035,6 @@ class DeploymentSampler(_RestClient):
                     values.append(float(value))
             return values
         return None
-
 
     async def sample_with_tokens(
         self,
@@ -1850,6 +1887,8 @@ class DeploymentSampler(_RestClient):
             has_rollout_refs = "rollout_tokens_references" in choice
             has_rollout_fmt = "rollout_tokens_format" in choice
             if has_rollout_refs or has_rollout_fmt:
+                if self.replay_recipient:
+                    raise ValueError("Protected replay does not support rollout_tokens_references")
                 if choice.get("rollout_tokens_format") != "parquet_v1" or not has_rollout_refs:
                     raise ValueError("Deployment returned incomplete Parquet rollout_tokens references")
                 if not self.r3_store_id or choice.get("r3_store_id") != self.r3_store_id:
@@ -1927,7 +1966,9 @@ class DeploymentSampler(_RestClient):
                 if len(references) != len(completion_ids):
                     raise RuntimeError(f"{column} references do not align with completion token IDs")
                 if any(span.get("file_index") is None for span in references.spans):
-                    raise ValueError(f"Deployment returned {column} references without stored rows for generated tokens")
+                    raise ValueError(
+                        f"Deployment returned {column} references without stored rows for generated tokens"
+                    )
 
             full_tokens = prompt_for_full + list(completion_ids)
             if rollout_tokens_references is not None and len(rollout_tokens_references) != len(full_tokens):

@@ -12,6 +12,7 @@ import pickle
 import shutil
 import asyncio
 import hashlib
+from typing import Any
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -204,15 +205,54 @@ def test_message_sampler_uses_restored_template_and_token_sampler_stays_primitiv
     assert sampler._do_one_completion.await_args.args[0] == [123, 456]
 
 
-def test_sdk_vendors_match_reviewed_lint_adapted_profile_sources():
-    for profile, digest in (
-        ("kimi_k3", "b04b6ecd223d0b8519c5926f095f9531e97396c915595674effcc39fd4658323"),
-        ("kimi_k31", "5ca26282a0f72a6786addd95958a8117605d02ecbec9951ae9b67e54a121ddd5"),
+def test_sdk_vendors_match_reviewed_lint_adapted_profile_sources() -> None:
+    for profile, filename, digest in (
+        ("kimi_k3", "encoding_k3.py", "b04b6ecd223d0b8519c5926f095f9531e97396c915595674effcc39fd4658323"),
+        ("kimi_k31", "encoding_k3.py", "5ca26282a0f72a6786addd95958a8117605d02ecbec9951ae9b67e54a121ddd5"),
+        (
+            "kimi_k32_flash",
+            "encoding_k32_flash.py",
+            "8789ac8e4e543fa6befdb25ea42b34cd8849ff65529d62d2be67b43e35d07339",
+        ),
     ):
         directory = Path(native.__file__).parents[1] / "_vendored" / profile
-        assert hashlib.sha256((directory / "encoding_k3.py").read_bytes()).hexdigest() == digest
+        assert hashlib.sha256((directory / filename).read_bytes()).hexdigest() == digest
         assert (directory / "LICENSE").is_file()
         assert (directory / "PROVENANCE.md").is_file()
+
+
+def test_kimi_k32_flash_native_profile_renders_numeric_effort_and_reloads(tokenizers: Any, tmp_path: Path) -> None:
+    _, _, profile = tokenizers
+    if profile != "kimi_k31":
+        return
+    # Reuse K3.1's byte-identical tiktoken.model with K3.2 Flash's reviewed config schema.
+    k31_dir = Path(tokenizers[0].name_or_path)
+    k32_dir = tmp_path / "k32_source"
+    k32_dir.mkdir()
+    shutil.copyfile(k31_dir / "tiktoken.model", k32_dir / "tiktoken.model")
+    k32_cfg = json.loads((k31_dir / "tokenizer_config.json").read_text())
+    k32_cfg["tokenizer_class"] = "KimiK32FlashTokenizer"
+    k32_cfg["auto_map"] = {"AutoTokenizer": ["tokenization_kimi_k32_flash.KimiK32FlashTokenizer", None]}
+    k32_cfg["model_max_length"] = 10485760
+    (k32_dir / "tokenizer_config.json").write_text(json.dumps(k32_cfg, indent=2))
+    (k32_dir / "config.json").write_text(json.dumps({"model_type": "kimi_k32_flash"}))
+
+    assert native.verify_source_dir(k32_dir) == "kimi_k32_flash"
+    built = native.build_fast_tokenizer(k32_dir)
+    assert built.apply_chat_template.profile == "kimi_k32_flash"
+    rendered_default = built.apply_chat_template(_MESSAGES, tokenize=False)
+    assert "thinking_effort=100" in rendered_default
+    rendered_75 = built.apply_chat_template(_MESSAGES, tokenize=False, reasoning_effort_value=75)
+    assert "thinking_effort=75" in rendered_75
+    with pytest.raises(ValueError, match="Use reasoning_effort or reasoning_effort_value"):
+        built.apply_chat_template(_MESSAGES, thinking_effort="max")
+
+    saved_dir = tmp_path / "k32_saved"
+    built.save_pretrained(saved_dir)
+    reloaded = native.load_native_tokenizer(str(saved_dir))
+    assert reloaded.apply_chat_template(_MESSAGES, tokenize=True, reasoning_effort_value=75) == built.apply_chat_template(
+        _MESSAGES, tokenize=True, reasoning_effort_value=75
+    )
 
 
 _DATA_FILES = ("config.json", "tiktoken.model", "tokenizer_config.json")

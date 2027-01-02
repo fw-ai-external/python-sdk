@@ -166,6 +166,12 @@ message TrainingRequest {
   // and forward_backward: an unknown or empty name is a 400 (literal_error).
   string loss_fn = 3;
   map<string, ConfigValue> loss_fn_config = 4;
+  // Pretraining: the step of the trainer's own data stream this
+  // forward_backward trains. The trainer cuts, splits and packs the step
+  // itself, so the request has no data, loss_fn "cross_entropy" and no
+  // loss_fn_config. Send it only to an engine whose get_info reports
+  // supports_pretrain_steps: an older engine ignores the field.
+  optional uint64 pretrain_step = 5;
 }
 
 // ---------------------------------------------------------------- custom loss
@@ -346,6 +352,18 @@ message GetInfoResponse {
   bool supports_router_replay = 7;
   LossCapabilities loss_capabilities = 8;
   bool supports_rollout_tokens_references = 9;
+  // The trainer serves its own pretraining data: a forward_backward may name
+  // one of its steps (TrainingRequest.pretrain_step) instead of carrying data.
+  bool supports_pretrain_steps = 10;
+  // A pretraining trainer's next pretrain step to send: the step its data
+  // stream is at. This is the pretraining data's step, not the optimizer's
+  // step_id. Absent on a trainer without pretraining data; while no pretrain
+  // step can train until a checkpoint load (the trainer restarted over
+  // checkpoints of its run, training stopped on non-finite gradients, the
+  // data failed); while gradients that a step or the client's data left on
+  // the GPU without an update refuse every step (until a load, or the unload
+  // of the LoRA model that holds them); and while a load runs.
+  optional uint64 next_step = 11;
 }
 
 // POST /api/v2/unload_model. Submits a future.
@@ -415,8 +433,24 @@ message SaveWeightsRequest {
   optional int64 ttl_seconds = 3;
 }
 
+// Where a pretraining trainer's data stands: the next pretrain step to train
+// and the cursor it starts at (token `offset` of document `doc` in the run's
+// document order), under run identity `identity` (a fingerprint of the data,
+// tokenizer and step layout). A checkpoint keeps the point it was saved at;
+// loading it moves the data there.
+message PretrainPoint {
+  uint64 step = 1;
+  uint64 doc = 2;
+  uint64 offset = 3;
+  string identity = 4;
+}
+
 message SaveWeightsResult {
   string path = 1;
+  // A pretraining trainer's save: where the checkpoint's data resumes, its
+  // step the next pretrain step after the last one committed. Absent on a
+  // trainer without pretraining data.
+  PretrainPoint pretrain = 2;
 }
 
 // Held-out decision temperatures, written into the checkpoint's decision.json.
@@ -471,6 +505,10 @@ message LoadWeightsRequest {
 
 message LoadWeightsResult {
   string path = 1;
+  // A pretraining trainer's load: the point the data moved to; its step is
+  // the next pretrain step to send. Absent on a trainer without pretraining
+  // data.
+  PretrainPoint pretrain = 2;
 }
 
 // POST /api/v2/load_adapter. Submits a future.
@@ -582,6 +620,14 @@ message FutureMetadata {
   uint64 response_payload_size = 1;
 }
 
+// A field of the request that the failure names. Besides the validation
+// kinds, a pretrain forward_backward's refusal may carry:
+//   kind "expected_step": path "pretrain_step", message the step the data
+//     stream is at (decimal); on a pretrain forward_backward that names
+//     another step.
+//   kind "load_required": path "pretrain_step", message the name of the
+//     latest checkpoint of the run; on a pretrain forward_backward that a
+//     restarted trainer refuses until a checkpoint load.
 message FieldError {
   string path = 1;
   string message = 2;

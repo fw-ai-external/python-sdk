@@ -5,13 +5,14 @@ from __future__ import annotations
 import os
 import json
 import time
+import asyncio
 import logging
 import dataclasses
 from typing import TYPE_CHECKING, Any, Mapping
 
 from fireworks.training.sdk import types
 from fireworks.training.sdk._wire import codec as wire_codec, transport as wire, training_v2_pb2 as wire_pb
-from fireworks.training.sdk._core._exceptions import APIStatusError
+from fireworks.training.sdk._core._exceptions import APIError, APIStatusError
 from fireworks.training.sdk._wire.negotiation import model_wire_state, session_wire_state
 from fireworks.training.sdk._core.lib.sync_only import sync_only
 from fireworks.training.sdk._core.lib.telemetry import Telemetry, capture_exceptions
@@ -40,23 +41,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CUSTOM_LOSS_UNSUPPORTED = "does not support server-side custom loss graphs"
+# The trainer router's own answer for a route it does not serve (FastAPI's
+# ``{"detail": ...}`` shape, also used by the Rust coordinator's fallback).
+_ROUTE_MISS_DETAIL = {404: "not found", 405: "method not allowed", 415: "unsupported media type"}
 
 
-def _custom_loss_graphs_unsupported(exc: APIStatusError) -> bool:
-    """Whether a create_custom_loss error means the trainer has no graph support.
-
-    A 400 carrying the trainer's own validation message is explicit. 404/405/415
-    count only when the body is a trainer error document (JSON), so a proxy or
-    ingress error page does not silently and permanently downgrade the client.
-    """
-    text = f"{exc} {getattr(exc, 'body', '')}".lower()
-    if exc.status_code == 400:
-        return _CUSTOM_LOSS_UNSUPPORTED in text
-    if exc.status_code not in (404, 405, 415):
-        return False
+def _error_body(exc: APIStatusError) -> object:
     body = getattr(exc, "body", None)
     if isinstance(body, (dict, list)):
-        return True
+        return body
     candidates = [body]
     response = getattr(exc, "response", None)
     if response is not None:
@@ -67,10 +60,31 @@ def _custom_loss_graphs_unsupported(exc: APIStatusError) -> bool:
     for candidate in candidates:
         if isinstance(candidate, str) and candidate.strip():
             try:
-                return isinstance(json.loads(candidate), (dict, list))
+                return json.loads(candidate)
             except ValueError:
                 continue
-    return False
+    return None
+
+
+def _custom_loss_graphs_unsupported(exc: APIStatusError) -> bool:
+    """Whether a create_custom_loss error means the trainer has no graph support.
+
+    A 400 carrying the trainer's own validation message is explicit. A 404/405/415
+    counts only when it is the trainer router's route-miss document. Gateway errors
+    (an ``error`` envelope for a missing trainer, or a ``create_custom_loss: ...``
+    detail for an expired session), proxy pages and other real 404s must reach the
+    caller instead of permanently downgrading the loss to the client-side fallback.
+    """
+    if exc.status_code == 400:
+        return _CUSTOM_LOSS_UNSUPPORTED in f"{exc} {getattr(exc, 'body', '')}".lower()
+    expected = _ROUTE_MISS_DETAIL.get(exc.status_code)
+    if expected is None:
+        return False
+    body = _error_body(exc)
+    if not isinstance(body, dict) or "error" in body:
+        return False
+    detail = body.get("detail")
+    return isinstance(detail, str) and detail.strip().lower() == expected
 
 
 class ServiceClient(TelemetryProvider):
@@ -120,6 +134,18 @@ class ServiceClient(TelemetryProvider):
         )
         logger.info(f"ServiceClient initialized for session {self.holder._session_id}")
 
+    async def _custom_loss_graph_support(self) -> bool | None:
+        try:
+            capabilities = await self._get_server_capabilities_v2()
+        except APIStatusError as exc:
+            # An old v1-only trainer answers get_server_capabilities with 404; treat it as unsupported.
+            if _custom_loss_graphs_unsupported(exc):
+                return False
+            raise
+        if not capabilities.HasField("supports_custom_loss_graph"):
+            return None
+        return capabilities.supports_custom_loss_graph
+
     def create_custom_loss(
         self, fn: PerDatumLossFn, input_ranks: Mapping[str, types.CustomLossInputRank]
     ) -> APIFuture[LossHandle]:
@@ -129,7 +155,6 @@ class ServiceClient(TelemetryProvider):
         1 for [T] and 2 for [T, K]. Trainers without graph support run the trace locally.
         """
         handle = trace_loss(fn, input_ranks, self.holder.get_session_id())
-        graph = encode_graph(handle)
 
         async def upload() -> LossHandle:
             if session_wire_state(self.holder).wire == "v1":
@@ -137,9 +162,23 @@ class ServiceClient(TelemetryProvider):
                     "create_custom_loss: trainer uses Training API v1, which has no server-side custom loss graphs; using client-side fallback"
                 )
                 return handle
-            request = wire_codec.encode_create_custom_loss(
-                self.holder.allocate_custom_loss_seq_id(), handle.name, handle.inputs, graph
-            )
+            # Validate the upload before reserving a sequence number. Local losses never need a wire graph.
+            try:
+                graph = encode_graph(handle)
+                request = wire_codec.encode_create_custom_loss(0, handle.name, handle.inputs, graph)
+            except ValueError as encoding_error:
+                # An oversized graph never reaches the trainer's capability check.
+                try:
+                    supported = await self._custom_loss_graph_support()
+                except APIError as exc:
+                    raise encoding_error from exc
+                if supported is not False:
+                    raise
+                logger.warning(
+                    "create_custom_loss: trainer does not support server-side custom loss graphs; using client-side fallback"
+                )
+                return handle
+            request.custom_loss_seq_id = self.holder.allocate_custom_loss_seq_id()
 
             async def send() -> LossHandle:
                 try:
@@ -150,6 +189,7 @@ class ServiceClient(TelemetryProvider):
                             request,
                             wire_pb.CreateCustomLossResponse,
                             session_id=handle.session_id,
+                            max_retries=0,
                         )
                 except APIStatusError as exc:
                     if _custom_loss_graphs_unsupported(exc):
@@ -166,17 +206,32 @@ class ServiceClient(TelemetryProvider):
 
         async def register() -> LossHandle:
             # The trainer answers a repeated graph with its existing loss_id, so
-            # creating the same loss again in this session returns the same handle.
-            created = self.holder._register_custom_loss(handle)
-            if created is not None:
-                return created
+            # creating the same loss again in this session returns the same handle;
+            # concurrent creators await the first creator's upload.
+            future, owner = self.holder._register_custom_loss(handle)
+            while not owner:
+                shared = asyncio.wrap_future(future)
+                # A waiter cancelled before the creator settles would otherwise leave
+                # the shared failure unretrieved on garbage collection.
+                shared.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+                # asyncio.wait raises only when this caller is cancelled, and never
+                # cancels the shared upload for the other callers.
+                await asyncio.wait([shared])
+                if not shared.cancelled():
+                    return shared.result()
+                # The creator was cancelled; take over the upload or join a newer one.
+                future, owner = self.holder._register_custom_loss(handle)
             try:
                 result = await upload()
-            except BaseException:
+            except BaseException as exc:
                 # A failed or cancelled upload must not prevent retrying this graph.
-                self.holder._unregister_custom_loss(handle)
+                self.holder._unregister_custom_loss(future, handle)
+                if isinstance(exc, asyncio.CancelledError):
+                    future.cancel()
+                else:
+                    future.set_exception(exc)
                 raise
-            self.holder._store_custom_loss(result)
+            future.set_result(result)
             return result
 
         return self.holder.run_coroutine_threadsafe(register())
@@ -186,6 +241,17 @@ class ServiceClient(TelemetryProvider):
     ) -> LossHandle:
         """Trace and await registration of a per-datum loss."""
         return await self.create_custom_loss(fn, input_ranks)
+
+    async def _get_server_capabilities_v2(self) -> wire_pb.ServerCapabilities:
+        with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
+            response, _ = await wire.call(
+                client,
+                "get_server_capabilities",
+                None,
+                wire_pb.ServerCapabilities,
+                max_retries=0,
+            )
+        return response
 
     def _get_server_capabilities_submit(
         self,
@@ -197,16 +263,8 @@ class ServiceClient(TelemetryProvider):
                     with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
                         return await client.service.get_server_capabilities(max_retries=0)
 
-                async def v2():
-                    with self.holder.aclient(ClientConnectionPoolType.TRAIN) as client:
-                        response, _ = await wire.call(
-                            client,
-                            "get_server_capabilities",
-                            None,
-                            wire_pb.ServerCapabilities,
-                            max_retries=0,
-                        )
-                    return wire_codec.decode_server_capabilities(response)
+                async def v2() -> types.GetServerCapabilitiesResponse:
+                    return wire_codec.decode_server_capabilities(await self._get_server_capabilities_v2())
 
                 return await session_wire_state(self.holder).call(v1, v2)
 

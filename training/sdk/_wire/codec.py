@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Iterable, Sequence
 from datetime import datetime, timezone
 
 import httpx
 import numpy as np
+import orjson
 from pydantic import TypeAdapter
 
 from fireworks.training.sdk import types
@@ -48,6 +49,11 @@ __all__ = [
 
 _INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+
+_MAX_GRAPH_BYTES = 64 * 1024
+_MAX_STRING_BYTES = 4096
+_MAX_CONTAINER_LEN = 256
+_MAX_ARG_DEPTH = 32
 
 # Public dtype name -> (wire enum, little-endian numpy dtype).
 _TENSOR_DTYPES: dict[str, tuple[int, np.dtype[Any]]] = {
@@ -340,7 +346,7 @@ def _encode_datum(datum: types.Datum, out: pb.Datum) -> None:
         out.advantage = float(advantage)
 
 
-def _encode_config_value(key: str, value: Any, out: pb.ConfigValue) -> None:
+def _encode_config_value(field: str, value: Any, out: pb.ConfigValue) -> None:
     if value is None:
         out.null_value = pb.NULL_VALUE
     # bool before int: bool is an int subclass.
@@ -348,7 +354,7 @@ def _encode_config_value(key: str, value: Any, out: pb.ConfigValue) -> None:
         out.bool_value = bool(value)
     elif isinstance(value, (int, np.integer)):
         if not _INT64_MIN <= int(value) <= _INT64_MAX:
-            raise ValueError(f"loss_fn_config[{key!r}]={value} does not fit in int64")
+            raise ValueError(f"{field}={value} does not fit in int64")
         out.int_value = int(value)
     elif isinstance(value, (float, np.floating)):
         # v1 serializes loss_fn_config in pydantic's JSON mode, which writes NaN and infinity as null; send the same.
@@ -362,15 +368,15 @@ def _encode_config_value(key: str, value: Any, out: pb.ConfigValue) -> None:
         out.map_value.SetInParent()
         for name, item in value.items():
             if not isinstance(name, str):
-                raise V2UnsupportedError(f"loss_fn_config[{key!r}] has a non-string key {name!r}")
-            _encode_config_value(f"{key}.{name}", item, out.map_value.values[name])
+                raise V2UnsupportedError(f"{field} has a non-string key {name!r}")
+            _encode_config_value(f"{field}.{name}", item, out.map_value.values[name])
     elif isinstance(value, (list, tuple)):
         out.list_value.SetInParent()
         for index, item in enumerate(value):
-            _encode_config_value(f"{key}[{index}]", item, out.list_value.values.add())
+            _encode_config_value(f"{field}[{index}]", item, out.list_value.values.add())
     else:
         raise V2UnsupportedError(
-            f"loss_fn_config[{key!r}] has type {type(value).__name__}; "
+            f"{field} has type {type(value).__name__}; "
             "values must be bool, int, float, str, None, lists or string-keyed mappings of them"
         )
 
@@ -378,7 +384,7 @@ def _encode_config_value(key: str, value: Any, out: pb.ConfigValue) -> None:
 def check_loss_fn_config(loss_fn_config: Mapping[str, Any] | None) -> None:
     """Reject config values v2 cannot carry before any request is reserved."""
     for key, value in (loss_fn_config or {}).items():
-        _encode_config_value(key, value, pb.ConfigValue())
+        _encode_config_value(f"loss_fn_config[{key!r}]", value, pb.ConfigValue())
 
 
 def encode_training_request(
@@ -391,7 +397,7 @@ def encode_training_request(
     """Body of forward and forward_backward."""
     request = pb.TrainingRequest(seq_id=seq_id, loss_fn=loss_fn)
     for key, value in (loss_fn_config or {}).items():
-        _encode_config_value(key, value, request.loss_fn_config[key])
+        _encode_config_value(f"loss_fn_config[{key!r}]", value, request.loss_fn_config[key])
     for datum in data:
         _encode_datum(datum, request.data.add())
     return request
@@ -505,6 +511,91 @@ def encode_telemetry(batch: types.TelemetryBatch) -> pb.TelemetryRequest:
     return request
 
 
+def _check_graph_arg(value: Any, depth: int, seen: set[str]) -> None:
+    if depth > _MAX_ARG_DEPTH:
+        raise ValueError("Custom loss argument nesting exceeds 32")
+    if isinstance(value, str):
+        if len(value.encode()) > _MAX_STRING_BYTES:
+            raise ValueError("Custom loss string exceeds 4096 bytes")
+        return
+    if value is None or isinstance(value, (bool, int, float)):
+        return
+    if isinstance(value, (list, tuple)):
+        if len(value) > _MAX_CONTAINER_LEN:
+            raise ValueError("Custom loss container exceeds 256 items")
+        for item in value:
+            _check_graph_arg(item, depth + 1, seen)
+        return
+    if not isinstance(value, Mapping):
+        raise ValueError(f"Unsupported custom loss argument type {type(value).__name__}")
+    if len(value) != 1:
+        raise ValueError("Custom loss argument mappings must use a container tag")
+    tag, payload = next(iter(value.items()))
+    if not isinstance(tag, str) or len(tag.encode()) > _MAX_STRING_BYTES:
+        raise ValueError("Custom loss keys must be strings of at most 4096 bytes")
+    if tag == "ref":
+        if not isinstance(payload, str) or payload not in seen:
+            raise ValueError("Custom loss reference to an unknown node")
+        return
+    if tag == "tuple":
+        if not isinstance(payload, list):
+            raise ValueError("Invalid custom loss tuple argument")
+        if len(payload) > _MAX_CONTAINER_LEN:
+            raise ValueError("Custom loss container exceeds 256 items")
+        for item in payload:
+            _check_graph_arg(item, depth + 2, seen)
+        return
+    if tag == "slice":
+        if not isinstance(payload, list) or len(payload) != 3:
+            raise ValueError("Invalid custom loss slice argument")
+        for item in payload:
+            _check_graph_arg(item, depth + 2, seen)
+        return
+    if tag == "dict":
+        if not isinstance(payload, Mapping):
+            raise ValueError("Invalid custom loss dict argument")
+        if len(payload) > _MAX_CONTAINER_LEN:
+            raise ValueError("Custom loss container exceeds 256 items")
+        if "__firetitan_float__" in payload:
+            raise ValueError("Reserved custom loss map key")
+        for key, item in payload.items():
+            if not isinstance(key, str) or len(key.encode()) > _MAX_STRING_BYTES:
+                raise ValueError("Custom loss keys must be strings of at most 4096 bytes")
+            _check_graph_arg(item, depth + 2, seen)
+        return
+    if tag == "ellipsis":
+        if payload is not True:
+            raise ValueError("Invalid custom loss ellipsis argument")
+        return
+    if tag == "float":
+        if payload not in ("inf", "-inf", "nan"):
+            raise ValueError("Invalid custom loss float argument")
+        return
+    if tag in ("dtype", "layout", "memory_format"):
+        # lazy: avoid a module import cycle with the tracer.
+        from fireworks.training.sdk._core.lib.public_interfaces.custom_loss import _rules
+
+        if not isinstance(payload, str) or payload not in _rules()[f"allowed_{tag}s"]:
+            raise ValueError(f"Unsupported custom loss {tag}: {payload!r}")
+        return
+    raise ValueError(f"Unknown custom loss argument tag {tag!r}")
+
+
+def _check_graph_container(values: Sequence[Any] | Mapping[str, Any], depth: int, seen: set[str]) -> None:
+    if len(values) > _MAX_CONTAINER_LEN:
+        raise ValueError("Custom loss container exceeds 256 items")
+    if isinstance(values, Mapping):
+        if len(values) == 1 and "__firetitan_float__" in values:
+            raise ValueError("Reserved custom loss map key")
+        if any(not isinstance(key, str) or len(key.encode()) > _MAX_STRING_BYTES for key in values):
+            raise ValueError("Custom loss keys must be strings of at most 4096 bytes")
+        items: Iterable[Any] = values.values()
+    else:
+        items = values
+    for value in items:
+        _check_graph_arg(value, depth, seen)
+
+
 def encode_create_custom_loss(
     custom_loss_seq_id: int, name: str, inputs: Sequence[types.CustomLossInput], graph: types.CustomLossGraph
 ) -> pb.CreateCustomLossRequest:
@@ -512,12 +603,22 @@ def encode_create_custom_loss(
     for item in inputs:
         request.inputs.add(name=item.name, rank=item.rank)
     request.graph.format = graph.format
+    seen: set[str] = set()
     for node in graph.nodes:
+        if len(node.target.encode()) > _MAX_STRING_BYTES:
+            raise ValueError("Custom loss node target is too long")
+        _check_graph_container(node.args, 0, seen)
+        _check_graph_container(node.kwargs, 0, seen)
         out = request.graph.nodes.add(op=node.op, name=node.name, target=node.target)
         for index, arg in enumerate(node.args):
-            _encode_config_value(f"{node.name}.args[{index}]", arg, out.args.add())
+            _encode_config_value(f"graph.{node.name}.args[{index}]", arg, out.args.add())
         for key, value in node.kwargs.items():
-            _encode_config_value(f"{node.name}.{key}", value, out.kwargs[key])
+            _encode_config_value(f"graph.{node.name}.kwargs[{key!r}]", value, out.kwargs[key])
+        seen.add(node.name)
+    # The coordinator bounds the compact JSON definition, including the name and inputs.
+    definition = {"name": name, "inputs": [item.model_dump() for item in inputs], **graph.model_dump()}
+    if len(orjson.dumps(definition, option=orjson.OPT_SERIALIZE_NUMPY)) > _MAX_GRAPH_BYTES:
+        raise ValueError("Custom loss graph exceeds 64 KiB")
     return request
 
 

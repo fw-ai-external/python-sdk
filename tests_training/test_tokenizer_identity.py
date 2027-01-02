@@ -37,7 +37,7 @@ def test_other_model_type_is_not_recognized(tmp_path: Path) -> None:
     assert identity.is_deepseek_v4_tokenizer_source(str(tmp_path)) is False
 
 
-@pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next", "glm5_next_text"])
+@pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next", "glm5_next_text", "glm_loop", "glm_loop_text"])
 def test_glm_context_restricts_code_without_selecting_v4(tmp_path: Path, model_type: str) -> None:
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     assert identity.requires_code_free_tokenizer_loading(str(tmp_path))
@@ -58,7 +58,9 @@ def test_glm_selected_context_cannot_drop_restrictive_loading_policy(context: st
     assert not identity.is_code_free_model_name(f"customer/{context}-unrelated")
 
 
-@pytest.mark.parametrize("base_model", ["zai-org/GLM-5", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash"])
+@pytest.mark.parametrize(
+    "base_model", ["zai-org/GLM-5", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash", identity.GLM54_MODEL_NAME]
+)
 def test_glm_sdk_context_restricts_an_opaque_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base_model: str
 ) -> None:
@@ -83,6 +85,68 @@ def test_glm_sdk_context_restricts_an_opaque_override(
     assert client.get_tokenizer() is sentinel
     assert _load_tokenizer_from_model_info(base_model, str(tmp_path)) is sentinel
     assert calls == [False, False]
+
+
+def test_glm54_sdk_loads_the_declared_fast_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # lazy: the tokenizer SDK is an optional dependency.
+    from transformers import PreTrainedTokenizerFast
+
+    from fireworks.training.sdk.client import FiretitanTrainingClient
+    from fireworks.training.sdk._core.lib.public_interfaces.sampling_client import _load_tokenizer_from_model_info
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "glm_loop"}))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "TokenizersBackend"}))
+    sentinel = object()
+    calls = []
+
+    def load(source: str, **kwargs: Any) -> Any:
+        calls.append((source, kwargs))
+        return sentinel
+
+    monkeypatch.setattr(PreTrainedTokenizerFast, "from_pretrained", load)
+    _load_tokenizer_from_model_info.cache_clear()
+    try:
+        assert _load_tokenizer_from_model_info(identity.GLM54_MODEL_NAME) is sentinel
+        assert _load_tokenizer_from_model_info(identity.GLM54_MODEL_NAME, str(tmp_path)) is sentinel
+        client = FiretitanTrainingClient.__new__(FiretitanTrainingClient)
+        client._tokenizer_model = identity.GLM54_REPOSITORY
+        client._tokenizer_base_model = identity.GLM54_MODEL_NAME
+        assert client.get_tokenizer() is sentinel
+        client._tokenizer_model = identity.GLM54_MODEL_NAME
+        assert client.get_tokenizer() is sentinel
+        local_alias = tmp_path / "accounts" / "fireworks" / "models" / "glm-5p4"
+        local_alias.mkdir(parents=True)
+        (local_alias / "config.json").write_text(json.dumps({"model_type": "glm_loop"}))
+        (local_alias / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "TokenizersBackend"}))
+        monkeypatch.chdir(tmp_path)
+        client._tokenizer_model = identity.GLM54_MODEL_NAME
+        assert client.get_tokenizer() is sentinel
+    finally:
+        _load_tokenizer_from_model_info.cache_clear()
+    assert calls == [
+        (source, {"extra_special_tokens": {}, "trust_remote_code": False})
+        for source in (
+            identity.GLM54_REPOSITORY,
+            str(tmp_path),
+            identity.GLM54_REPOSITORY,
+            identity.GLM54_REPOSITORY,
+            identity.GLM54_MODEL_NAME,
+        )
+    ]
+    assert identity.TOKENIZER_IDENTITY_POLICY_CAPABILITY.endswith("exact-standard-context-v10")
+    for repo in ("zai-org/GLM-5.4", "zai-org/GLM-5.4/", " zai-org/GLM-5.4/ ", "zai-org/GLM-5.4-BF16", "zai-org/GLM-5.4-FP8"):
+        assert identity.is_glm54_tokenizer_source(repo)
+        assert identity.is_glm5_model_name(repo)
+    for renderer in (
+        "glm54_low",
+        "glm54_high",
+        "glm54_max",
+        "glm54_preserve_thinking_low",
+        "glm54_preserve_thinking_high",
+        "glm54_preserve_thinking_max",
+    ):
+        assert identity.is_glm5_model_name(renderer)
+        assert identity.is_code_free_model_name(renderer)
 
 
 @pytest.mark.parametrize("model_type", ["qwen3", "llama", "new_model_family"])
@@ -579,21 +643,27 @@ def test_unrelated_model_generic_loading_remains_unchanged(monkeypatch):
         # registry-onboarded Fireworks resource IDs.
         ("moonshotai/Kimi-K3", True),
         ("moonshotai/Kimi-K3.1-Pro", True),
+        ("moonshotai/Kimi-K3.2-Flash", True),
         ("accounts/fireworks/models/kimi-k3", True),
         ("accounts/fireworks/models/kimi-k3p1-pro", True),
+        ("accounts/fireworks/models/kimi-k3p2-flash", True),
         # Registry-style normalization: strip, trailing slashes, case.
         ("accounts/fireworks/models/kimi-k3/", True),
         ("MOONSHOTAI/KIMI-K3.1-PRO", True),
+        ("MOONSHOTAI/KIMI-K3.2-FLASH/", True),
         (" moonshotai/Kimi-K3 ", True),
         # The exact architecture model_type strings are independently
         # selected control-plane context.
         ("kimi_k3", True),
         ("kimi_k31", True),
+        ("kimi_k32_flash", True),
+        ("kimi_k32_flash_text", True),
         ("Kimi_K31/", True),
         # Substrings, basenames, ancestors, namespaces and forks never
         # contribute identity.
         ("accounts/team/models/kimi-k3-finetune", False),
         ("accounts/fireworks/models/kimi-k3p1-pro/finetune-x", False),
+        ("accounts/fireworks/models/kimi-k3p2-flash/finetune-x", False),
         ("acme/Kimi-K3", False),
         ("moonshotai/Kimi-K30", False),
         ("accounts/fireworks/models/kimi-k3p10", False),
@@ -625,7 +695,7 @@ def test_kimi_empty_and_missing_inputs_are_not_recognized() -> None:
     assert identity.is_kimi_k3_k31_tokenizer_source("/nonexistent/path/xyz") is False
 
 
-@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31"])
+@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31", "kimi_k32_flash", "kimi_k32_flash_text"])
 def test_kimi_config_model_type_branch(tmp_path: Path, model_type: str) -> None:
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     assert identity.is_kimi_k3_k31_tokenizer_source(str(tmp_path)) is True
@@ -672,12 +742,27 @@ def test_kimi_configless_digest_branch(tmp_path: Path, monkeypatch: pytest.Monke
     assert identity.is_kimi_k3_k31_tokenizer_source(str(tmp_path)) is False
 
 
-def test_kimi_vocab_digest_alone_is_not_enough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both the shared vocabulary and a pinned tokenizer_config must match."""
+def test_kimi_k32_flash_configless_schema_branch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     vocab = tmp_path / "tiktoken.model"
     vocab.write_bytes(b"shared vocab bytes")
-    (tmp_path / "tokenizer_config.json").write_bytes(b"unreviewed config bytes")
+    valid_config = {
+        "added_tokens_decoder": identity._KIMI_K3_ADDED_TOKENS_DECODER,
+        "additional_special_tokens": identity._KIMI_K3_ADDITIONAL_SPECIAL_TOKENS,
+        "auto_map": {"AutoTokenizer": ["tokenization_kimi_k32_flash.KimiK32FlashTokenizer", None]},
+        "bos_token": "[BOS]",
+        "clean_up_tokenization_spaces": False,
+        "eos_token": "[EOS]",
+        "model_max_length": 10485760,
+        "pad_token": "[PAD]",
+        "tokenizer_class": "KimiK32FlashTokenizer",
+        "unk_token": "[UNK]",
+    }
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(valid_config, indent=2))
     monkeypatch.setattr(identity, "KIMI_K3_K31_TIKTOKEN_MODEL_SHA256", hashlib.sha256(vocab.read_bytes()).hexdigest())
+    assert identity.is_kimi_k3_k31_tokenizer_source(str(tmp_path)) is True
+    assert identity.requires_code_free_tokenizer_loading(str(tmp_path)) is True
+    tampered = {**valid_config, "tokenizer_class": "TamperedTokenizer"}
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(tampered))
     assert identity.is_kimi_k3_k31_tokenizer_source(str(tmp_path)) is False
 
 

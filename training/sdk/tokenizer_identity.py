@@ -9,13 +9,14 @@ Currently covered families:
 
 * DeepSeek V4 (``deepseek_v4``), recognized by ``tokenizer.json`` digests;
 * DeepSeek V4.1, restricted separately without selecting a V4 renderer;
-* GLM-5 / GLM-5.3 / GLM-5.3-Flash, restricted by exact selected context,
+* GLM-5 / GLM-5.3 / GLM-5.3-Flash / GLM-5.4, restricted by exact selected context,
   model configuration or their shared fast-tokenizer data, not chat identity;
-* Kimi K3 / K3.1 (``kimi_k3`` / ``kimi_k31``), recognized by the shared
-  tiktoken vocabulary digest plus a pinned ``tokenizer_config.json`` digest.
-  The two models ship byte-identical ``tiktoken.model`` vocabularies and
-  equivalent tokenization; their ``encoding_k3.py`` chat encoders are
-  distinct reviewed contracts and are never aliased.
+* Kimi K3 / K3.1 / K3.2 Flash (``kimi_k3`` / ``kimi_k31`` / ``kimi_k32_flash``),
+  recognized by the shared tiktoken vocabulary digest plus a pinned or
+  schema-verified ``tokenizer_config.json``. The three models ship
+  byte-identical ``tiktoken.model`` vocabularies and equivalent tokenization;
+  their XTML chat encoders are distinct reviewed contracts and are never
+  aliased.
 * Qwen, MiniMax, Gemma and Nemotron selected context restricts checkpoint code
   without certifying artifact identity or model compatibility.
 """
@@ -41,18 +42,27 @@ DEEPSEEK_V4_REPOSITORIES = frozenset({"deepseek-ai/DeepSeek-V4-Flash-0731", "dee
 # Capability history: "deepseek-v4-tokenizer-identity/separate-family-and-code-policy"
 # covered DeepSeek V4 only; later revisions added V4.1, saved Kimi profiles,
 # GLM and exact restrictive standard-family/renderer context.
-TOKENIZER_IDENTITY_POLICY_CAPABILITY = "deepseek-v4-v41+kimi-k3-k31+glm5-tokenizer-identity/exact-standard-context-v9"
+TOKENIZER_IDENTITY_POLICY_CAPABILITY = "deepseek-v4-v41+kimi-k3-k31+glm5-tokenizer-identity/exact-standard-context-v10"
 
-GLM5_MODEL_TYPES = frozenset({"glm_moe_dsa", "glm5_next", "glm5_next_text"})
-GLM5_REPOSITORIES = frozenset(
-    {
-        "zai-org/GLM-5",
-        "zai-org/GLM-5-FP8",
-        "zai-org/GLM-5.3",
-        "zai-org/GLM-5.3-BF16",
-        "zai-org/GLM-5.3-Flash",
-        "zai-org/GLM-5.3-Flash-BF16",
-    }
+GLM54_REPOSITORY = "zai-org/GLM-5.4"
+GLM54_REPOSITORIES = frozenset({GLM54_REPOSITORY, "zai-org/GLM-5.4-BF16", "zai-org/GLM-5.4-FP8"})
+_GLM54_REPOSITORIES_CASEFOLDED = frozenset(repo.casefold() for repo in GLM54_REPOSITORIES)
+GLM54_MODEL_NAME = "accounts/fireworks/models/glm-5p4"
+GLM54_MODEL_TYPES = frozenset({"glm_loop", "glm_loop_text"})
+
+GLM5_MODEL_TYPES = frozenset({"glm_moe_dsa", "glm5_next", "glm5_next_text"}) | GLM54_MODEL_TYPES
+GLM5_REPOSITORIES = (
+    frozenset(
+        {
+            "zai-org/GLM-5",
+            "zai-org/GLM-5-FP8",
+            "zai-org/GLM-5.3",
+            "zai-org/GLM-5.3-BF16",
+            "zai-org/GLM-5.3-Flash",
+            "zai-org/GLM-5.3-Flash-BF16",
+        }
+    )
+    | GLM54_REPOSITORIES
 )
 GLM5_MODEL_NAMES = frozenset(
     {
@@ -62,18 +72,23 @@ GLM5_MODEL_NAMES = frozenset(
         "zai-org/glm-5.3-bf16",
         "zai-org/glm-5.3-flash",
         "zai-org/glm-5.3-flash-bf16",
+        *(repo.lower() for repo in GLM54_REPOSITORIES),
         "accounts/fireworks/models/glm-5",
         "accounts/fireworks/models/glm-5p3",
         "accounts/fireworks/models/glm-5p3-flash",
+        GLM54_MODEL_NAME,
         "glm5",
         "glm53",
         "glm53_flash",
         "glmmoedsaforcausallm",
         "glm5nextforconditionalgeneration",
+        "glmloopforconditionalgeneration",
     }
 )
 GLM5_RENDERER_NAMES = frozenset(
-    name + suffix for name in ("glm5", "glm53", "glm53_flash") for suffix in ("", "_interleaved", "_preserve_thinking")
+    name + suffix
+    for name in ("glm5", "glm53", "glm53_flash", "glm54")
+    for suffix in ("", "_interleaved", "_preserve_thinking")
 ) | {
     "glm5_release",
     "glm53_flash_preserve_thinking_low",
@@ -82,6 +97,12 @@ GLM5_RENDERER_NAMES = frozenset(
     "glm53_flash_low",
     "glm53_flash_high",
     "glm53_flash_max",
+    "glm54_preserve_thinking_low",
+    "glm54_preserve_thinking_high",
+    "glm54_preserve_thinking_max",
+    "glm54_low",
+    "glm54_high",
+    "glm54_max",
 }
 # The original and fast-tokenizer save_pretrained forms are byte-identical.
 GLM5_TOKENIZER_JSON_SHA256 = frozenset({"19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d"})
@@ -168,38 +189,119 @@ DEEPSEEK_V4_MODEL_NAMES = frozenset(
 )
 
 # ---------------------------------------------------------------------------
-# Kimi K3 / K3.1 (Moonshot AI)
+# Kimi K3 / K3.1 / K3.2 Flash (Moonshot AI)
 # ---------------------------------------------------------------------------
 #
-# Both checkpoints ship a tiktoken vocabulary (``tiktoken.model``) behind a
-# remote-code ``TikTokenTokenizer`` (``auto_map`` on ``tokenizer_config.json``)
-# and no ``tokenizer.json``, so the DeepSeek V4 digest file does not apply.
-# The recognition data signal is the shared vocabulary digest plus a pinned
-# ``tokenizer_config.json`` digest. The checkpoint Python
-# (``tokenization_kimi.py``) is never read for identity and never imported on
-# any path.
+# These checkpoints ship a tiktoken vocabulary (``tiktoken.model``) behind a
+# remote-code tokenizer (``auto_map`` on ``tokenizer_config.json``) and no
+# ``tokenizer.json``, so the DeepSeek V4 digest file does not apply. The
+# recognition data signal is the shared vocabulary digest plus a pinned or
+# schema-verified ``tokenizer_config.json``. Checkpoint Python
+# (``tokenization_kimi.py`` / ``tokenization_kimi_k32_flash.py``) is never read
+# for identity and never imported on any path.
 KIMI_K3_MODEL_TYPE = "kimi_k3"
 KIMI_K31_MODEL_TYPE = "kimi_k31"
-KIMI_K3_K31_MODEL_TYPES = frozenset({KIMI_K3_MODEL_TYPE, KIMI_K31_MODEL_TYPE})
+KIMI_K32_FLASH_MODEL_TYPE = "kimi_k32_flash"
+KIMI_K32_FLASH_TEXT_MODEL_TYPE = "kimi_k32_flash_text"
+KIMI_K32_FLASH_MODEL_TYPES = frozenset({KIMI_K32_FLASH_MODEL_TYPE, KIMI_K32_FLASH_TEXT_MODEL_TYPE})
+KIMI_K3_K31_MODEL_TYPES = frozenset({KIMI_K3_MODEL_TYPE, KIMI_K31_MODEL_TYPE}) | KIMI_K32_FLASH_MODEL_TYPES
 
-# Digest-reviewed Hugging Face repositories, recognized without a read.
+# Reviewed Hugging Face repositories, recognized without a read.
 KIMI_K3_REPOSITORY = "moonshotai/Kimi-K3"
 KIMI_K31_REPOSITORY = "moonshotai/Kimi-K3.1-Pro"
-KIMI_K3_K31_REPOSITORIES = frozenset({KIMI_K3_REPOSITORY, KIMI_K31_REPOSITORY})
+KIMI_K32_FLASH_REPOSITORY = "moonshotai/Kimi-K3.2-Flash"
+KIMI_K3_K31_REPOSITORIES = frozenset({KIMI_K3_REPOSITORY, KIMI_K31_REPOSITORY, KIMI_K32_FLASH_REPOSITORY})
 
-# Byte-identical in ``moonshotai/Kimi-K3@301be1b8`` and
-# ``moonshotai/Kimi-K3.1-Pro@6d0a0202``: one shared BPE vocabulary.
+# Byte-identical across Kimi K3, Kimi K3.1 Pro and Kimi K3.2 Flash: one shared BPE vocabulary.
 KIMI_K3_K31_TIKTOKEN_MODEL_SHA256 = "b6c497a7469b33ced9c38afb1ad6e47f03f5e5dc05f15930799210ec050c5103"
 
-# The reviewed ``tokenizer_config.json`` of each model. Both declare
-# ``TikTokenTokenizer`` with an ``auto_map`` entry, which is exactly the
-# remote-code surface code-free loading bypasses.
+# The reviewed ``tokenizer_config.json`` digests of K3 and K3.1, plus the exact
+# data schema of K3.2 Flash's ``KimiK32FlashTokenizer`` declaration.
 KIMI_K3_TOKENIZER_CONFIG_SHA256 = "5d0803c94db9cd78763499e0956c95fd5a225c14a727e5a6cf5db3f96f010a6e"
 KIMI_K31_TOKENIZER_CONFIG_SHA256 = "9fc322181b8ec44236e148916aea4b6c2467b66ded7bfaff0efe623ad750b852"
 KIMI_K3_K31_TOKENIZER_CONFIG_SHA256 = frozenset({KIMI_K3_TOKENIZER_CONFIG_SHA256, KIMI_K31_TOKENIZER_CONFIG_SHA256})
 
-# Reviewed canonical Kimi K3/K3.1 identifiers (normalized lowercase form):
-# the digest-pinned Hugging Face repositories and the Fireworks resource IDs
+_KIMI_K32_FLASH_ALLOWED_CONFIG_KEYS = frozenset(
+    {
+        "added_tokens_decoder",
+        "additional_special_tokens",
+        "auto_map",
+        "bos_token",
+        "clean_up_tokenization_spaces",
+        "eos_token",
+        "extra_special_tokens",
+        "model_max_length",
+        "pad_token",
+        "tokenizer_class",
+        "unk_token",
+    }
+)
+_KIMI_K3_SPECIAL_TOKEN_CONTENTS = {
+    "163584": ("[BOS]", True),
+    "163585": ("[EOS]", True),
+    "163586": ("<|end_of_msg|>", True),
+    "163587": ("<|open|>", False),
+    "163588": ("<|close|>", False),
+    "163589": ("<|sep|>", False),
+    "163590": ("[start_header_id]", True),
+    "163591": ("[end_header_id]", True),
+    "163593": ("[EOT]", True),
+    "163602": ("<|media_begin|>", True),
+    "163603": ("<|media_content|>", True),
+    "163604": ("<|media_end|>", True),
+    "163605": ("<|media_pad|>", True),
+    "163649": ("<osagent_mode>", True),
+    "163838": ("[UNK]", True),
+    "163839": ("[PAD]", True),
+}
+_KIMI_K3_ADDED_TOKENS_DECODER = {
+    token_id: {
+        "content": content,
+        "lstrip": False,
+        "normalized": False,
+        "rstrip": False,
+        "single_word": False,
+        "special": special,
+    }
+    for token_id, (content, special) in _KIMI_K3_SPECIAL_TOKEN_CONTENTS.items()
+}
+_KIMI_K3_ADDITIONAL_SPECIAL_TOKENS = [
+    "<|end_of_msg|>",
+    "[start_header_id]",
+    "[end_header_id]",
+    "[EOT]",
+    "<|media_begin|>",
+    "<|media_content|>",
+    "<|media_end|>",
+    "<|media_pad|>",
+    "<osagent_mode>",
+]
+
+
+def is_kimi_k32_flash_tokenizer_config(config: Any) -> bool:
+    """Validate the reviewed Kimi K3.2 Flash ``tokenizer_config.json`` data schema."""
+    if not isinstance(config, dict) or not set(config).issubset(_KIMI_K32_FLASH_ALLOWED_CONFIG_KEYS):
+        return False
+    model_max_length = config.get("model_max_length", 0)
+    return (
+        config.get("tokenizer_class") == "KimiK32FlashTokenizer"
+        and config.get("auto_map")
+        == {"AutoTokenizer": ["tokenization_kimi_k32_flash.KimiK32FlashTokenizer", None]}
+        and config.get("bos_token") == "[BOS]"
+        and config.get("eos_token") == "[EOS]"
+        and config.get("unk_token") == "[UNK]"
+        and config.get("pad_token") == "[PAD]"
+        and config.get("clean_up_tokenization_spaces") is False
+        and config.get("added_tokens_decoder") == _KIMI_K3_ADDED_TOKENS_DECODER
+        and config.get("additional_special_tokens") == _KIMI_K3_ADDITIONAL_SPECIAL_TOKENS
+        and config.get("extra_special_tokens", {}) == {}
+        and type(model_max_length) is int
+        and model_max_length > 0
+    )
+
+
+# Reviewed canonical Kimi K3/K3.1/K3.2 Flash identifiers (normalized lowercase form):
+# the reviewed Hugging Face repositories and the Fireworks resource IDs
 # onboarded in the renderer capability registry. Exact membership only, like
 # the DeepSeek V4 names.
 KIMI_K3_MODEL_NAMES = frozenset(
@@ -214,7 +316,14 @@ KIMI_K31_MODEL_NAMES = frozenset(
         "accounts/fireworks/models/kimi-k3p1-pro",
     }
 )
-KIMI_K3_K31_MODEL_NAMES = KIMI_K3_MODEL_NAMES | KIMI_K31_MODEL_NAMES
+KIMI_K32_FLASH_MODEL_NAME = "accounts/fireworks/models/kimi-k3p2-flash"
+KIMI_K32_FLASH_MODEL_NAMES = frozenset(
+    {
+        "moonshotai/kimi-k3.2-flash",
+        KIMI_K32_FLASH_MODEL_NAME,
+    }
+)
+KIMI_K3_K31_MODEL_NAMES = KIMI_K3_MODEL_NAMES | KIMI_K31_MODEL_NAMES | KIMI_K32_FLASH_MODEL_NAMES
 
 
 def is_deepseek_v4_model_name(model_name: str | None) -> bool:
@@ -273,6 +382,24 @@ def is_code_free_model_name(model_name: str | None) -> bool:
     }
 
 
+def is_glm54_tokenizer_source(tokenizer_model: str) -> bool:
+    """Identify the released tokenizer declaration for fast-backend loading."""
+    if not tokenizer_model:
+        return False
+    root = Path(tokenizer_model)
+    if not root.is_dir():
+        normalized = tokenizer_model.strip().rstrip("/").casefold()
+        return normalized in _GLM54_REPOSITORIES_CASEFOLDED
+
+    model_config = _read_json(root / "config.json") or {}
+    model_type = model_config.get("model_type")
+    if not isinstance(model_type, str) or model_type not in GLM54_MODEL_TYPES:
+        return False
+
+    tokenizer_config = _read_json(root / "tokenizer_config.json") or {}
+    return tokenizer_config.get("tokenizer_class") == "TokenizersBackend"
+
+
 def is_glm5_model_name(model_name: str | None) -> bool:
     """Restrict exact GLM context without assigning a shared chat profile."""
     if not model_name:
@@ -285,6 +412,7 @@ def is_glm5_model_name(model_name: str | None) -> bool:
 # Whitespace separates entries only; names, namespaces and sizes are never inferred.
 _STANDARD_TOKENIZER_MODEL_NAMES = frozenset("""
     meta-models/muse-glimmer-30b accounts/fireworks/models/muse-glimmer-30b
+    meta-models/muse-glimmer-1.5-30b accounts/fireworks/models/muse-glimmer-1p5-30b
     meta-models/muse-spark-1.2-816b-a42b-nvfp4-open accounts/fireworks/models/muse-spark-open-nvfp4
     reflection/beam-1.0-501b-a23b reflection/beam-1.0-501b-a23b-nvfp4
     accounts/fireworks/models/beam-1p0-501b-a23b-nvfp4
@@ -361,7 +489,9 @@ _STANDARD_TOKENIZER_MODEL_TYPES = frozenset("""
     nemotronhforcausallm nemotronh_omni_reasoning_v3 nemotronh_nano_omni_reasoning_v3
     """.split())
 _STANDARD_TOKENIZER_RENDERER_NAMES = frozenset("""
-    muse_glimmer muse_spark muse_spark_low muse_spark_medium muse_spark_high muse_spark_xhigh beam
+    muse_glimmer
+    muse_glimmer_1p5 muse_glimmer_1p5_low muse_glimmer_1p5_medium muse_glimmer_1p5_high muse_glimmer_1p5_xhigh
+    muse_spark muse_spark_low muse_spark_medium muse_spark_high muse_spark_xhigh beam
     qwen2_5 qwen3 qwen3_vl qwen3_vl_instruct qwen3_disable_thinking qwen3_instruct
     qwen3_5 qwen3_5_disable_thinking qwen3_5_interleaved qwen3_5_disable_thinking_interleaved
     qwen3_6 qwen3_6_disable_thinking qwen3_6_preserve_thinking qwen3_6_interleaved
@@ -729,9 +859,11 @@ def _local_kimi_k3_k31_data_matches(root: Path) -> bool:
     profile = config.get("kimi_native_profile")
     if isinstance(profile, str) and profile in KIMI_K3_K31_MODEL_TYPES and (root / "tokenizer.json").is_file():
         return True
+    if _sha256(root / "tiktoken.model") != KIMI_K3_K31_TIKTOKEN_MODEL_SHA256:
+        return False
     return (
-        _sha256(root / "tiktoken.model") == KIMI_K3_K31_TIKTOKEN_MODEL_SHA256
-        and _sha256(root / "tokenizer_config.json") in KIMI_K3_K31_TOKENIZER_CONFIG_SHA256
+        _sha256(root / "tokenizer_config.json") in KIMI_K3_K31_TOKENIZER_CONFIG_SHA256
+        or is_kimi_k32_flash_tokenizer_config(config)
     )
 
 
@@ -750,8 +882,13 @@ def _hub_kimi_k3_k31_data_matches(model: str, *, revision: str | None, local_fil
     vocab_path = _hub_download(model, "tiktoken.model", revision=revision, local_files_only=local_files_only)
     if vocab_path is None or _sha256(vocab_path) != KIMI_K3_K31_TIKTOKEN_MODEL_SHA256:
         return False
-    config_path = _hub_download(model, "tokenizer_config.json", revision=revision, local_files_only=local_files_only)
-    return config_path is not None and _sha256(config_path) in KIMI_K3_K31_TOKENIZER_CONFIG_SHA256
+    if config_path is None:
+        config_path = _hub_download(model, "tokenizer_config.json", revision=revision, local_files_only=local_files_only)
+        config = _read_json(config_path) if config_path is not None else None
+    return config_path is not None and (
+        _sha256(config_path) in KIMI_K3_K31_TOKENIZER_CONFIG_SHA256
+        or is_kimi_k32_flash_tokenizer_config(config)
+    )
 
 
 def _kimi_k3_k31_source_matches(

@@ -551,3 +551,81 @@ def test_failed_backward_ack_stops_waiting_uploads_before_releasing_slots(monkey
     finally:
         release.set()
         service.close()
+
+
+def test_save_weights_for_sampler_pipelines_behind_save_state_without_blocking():
+    from threading import Event
+
+    from fireworks.training.sdk.client import FiretitanTrainingClient
+
+    calls: list[tuple[str, int | None]] = []
+    results: dict[str, dict[str, str]] = {}
+    both_submitted = Event()
+    release_futures = Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        operation = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(request.content)
+        if operation == "retrieve_future":
+            await asyncio.to_thread(release_futures.wait, 5)
+            return httpx.Response(200, json=results[body["request_id"]])
+        calls.append((operation, body.get("seq_id")))
+        req_id = f"{operation}-{body.get('seq_id')}"
+        if operation == "save_weights":
+            results[req_id] = {"path": f"dcp/{body['path']}"}
+        elif operation == "save_weights_for_sampler":
+            results[req_id] = {"path": f"sampler/{body['path']}"}
+        elif operation == "unload_model":
+            results[req_id] = {"model_id": "model-1", "type": "unload_model"}
+        else:
+            raise AssertionError(operation)
+        submitted_ops = [op for op, _ in calls]
+        if "save_weights" in submitted_ops and "save_weights_for_sampler" in submitted_ops:
+            both_submitted.set()
+        return httpx.Response(200, json={"request_id": req_id})
+
+    service = sdk.ServiceClient(
+        api_key="fw-test",
+        base_url="https://trainer.test",
+        _skip_session=True,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        _client_config={"use_pyqwest_transport": False},
+    )
+    client = FiretitanTrainingClient(
+        holder=service.holder,
+        model_seq_id=0,
+        model_id="model-1",
+        lora_rank=8,
+    )
+    client.session_id = "sess1234"
+    try:
+        state_future = client.save_state("step-1")
+        sampler_future = client.save_weights_for_sampler("step-1")
+        async_future = asyncio.run(client.save_weights_for_sampler_async("step-2"))
+
+        # All submissions return before the server completes retrieve_future,
+        # and save_weights_for_sampler queues behind save_state in seq_id order.
+        assert both_submitted.wait(5), f"expected pipelined submissions, got {calls}"
+        assert not state_future.future().done()
+        assert not sampler_future.future().done()
+        assert not async_future.future().done()
+
+        unload_future = client.unload_model()
+        release_futures.set()
+
+        assert state_future.result(timeout=5).path == "dcp/step-1"
+        assert sampler_future.result(timeout=5).path == "sampler/step-1-sess1234"
+        assert async_future.result(timeout=5).path == "sampler/step-2-sess1234"
+        assert unload_future.result(timeout=5).model_id == "model-1"
+        assert calls == [
+            ("save_weights", 1),
+            ("save_weights_for_sampler", 2),
+            ("save_weights_for_sampler", 3),
+            ("unload_model", None),
+        ]
+        assert "step-1-sess1234" in client._saved_sampler_names
+        assert "step-2-sess1234" in client._saved_sampler_names
+        assert client._sampler_checkpoint_saved is True
+    finally:
+        release_futures.set()
+        service.close()

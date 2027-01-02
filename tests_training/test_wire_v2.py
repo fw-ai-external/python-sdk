@@ -941,6 +941,30 @@ def test_custom_loss_runs_in_one_v2_request(connect: Callable[..., FiretitanServ
     assert request.data[0].loss_fn_inputs["scale"].is_scalar
 
 
+@pytest.mark.parametrize("supported", [False, True])
+def test_large_serverless_loss_uses_model_capability(
+    connect: Callable[..., FiretitanServiceClient], supported: bool
+) -> None:
+    def futures(operation: str, _body: bytes) -> list[pb.FutureResponse]:
+        assert operation == "create_model"
+        result = pb.CreateModelResult(
+            model_id="model-1", loss_capabilities=pb.LossCapabilities(supports_custom_loss_graph=supported)
+        )
+        return [pb.FutureResponse(create_model=result)]
+
+    trainer = FakeV2Trainer(futures=futures)
+    service = connect(trainer, route=SERVERLESS)
+    service.create_lora_training_client("test/model", rank=8)
+    trainer.calls.clear()
+    future = service.create_custom_loss(lambda logprobs: (logprobs[[0] * 300].sum(), {}), {"logprobs": 1})
+    if supported:
+        with pytest.raises(ValueError, match="256 items"):
+            future.result(timeout=10)
+    else:
+        assert future.result(timeout=10).loss_id is None
+    assert trainer.calls == []
+
+
 def test_v2_trainer_routes_every_call_by_header(connect):
     trainer = FakeV2Trainer()
     service = connect(trainer)

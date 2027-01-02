@@ -637,9 +637,20 @@ class FireworksClient(_RestClient):
         output_model = f"accounts/{account_id}/models/{output_model_id}"
         path = f"/v1/{name}:promote"
         logger.info("Promoting session checkpoint '%s' -> model '%s'", name, output_model)
-        # The gateway resolves the checkpoint bucket from the session's bound trainer.
+        # Regional sync and model copy run in the durable promotion operation
+        # instead of inside an HTTP request capped by the gateway deadline.
         body = {"output_model": output_model, "base_model": base_model}
-        resp = self._post(path, json=body, timeout=HTTP_LONG_WRITE_TIMEOUT_S)
+        resp = self._post(
+            path,
+            json={**body, "async_promotion": True},
+            timeout=HTTP_LONG_WRITE_TIMEOUT_S,
+        )
+        if _is_unknown_async_promotion_field(resp):
+            logger.info(
+                "Server does not support async session checkpoint promotion; "
+                "retrying synchronously."
+            )
+            resp = self._post(path, json=body, timeout=HTTP_LONG_WRITE_TIMEOUT_S)
         if not resp.is_success:
             raise RuntimeError(
                 format_session_checkpoint_promotion_error(
@@ -647,7 +658,24 @@ class FireworksClient(_RestClient):
                     checkpoint_id=checkpoint_id,
                 )
             )
-        return self._log_promoted_model(resp.json())
+        result = resp.json()
+        operation = result.get("operation")
+        if operation:
+            logger.info("Promotion operation started: %s", operation.get("name"))
+            operation = self._wait_for_operation(operation)
+            model = operation.get("response") or result.get("model")
+            if not model:
+                raise RuntimeError(
+                    format_sdk_error(
+                        f"Failed to promote checkpoint '{checkpoint_id}'",
+                        "promotion operation completed without a model response",
+                        "Check the operation and output model in the Fireworks console.",
+                        docs_url=DOCS_SDK,
+                    )
+                )
+            model.pop("@type", None)
+            return self._log_promoted_model({"model": model})
+        return self._log_promoted_model(result)
 
     def list_training_session_checkpoints(
         self,

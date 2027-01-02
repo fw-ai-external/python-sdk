@@ -58,6 +58,7 @@ def test_promote_session_checkpoint_builds_request():
     assert captured["body"] == {
         "output_model": "accounts/acct1/models/my-out",
         "base_model": "accounts/fireworks/models/qwen3-8b",
+        "async_promotion": True,
     }
     assert "trainer_job_id" not in captured["body"]
     assert model["state"] == "READY"
